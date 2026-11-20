@@ -1,0 +1,215 @@
+# FBR-101 — verificação bruta (QA 8)
+
+- Data: 2026-11-17
+- Repo: `<repo>` (execução in place, branch `master`)
+- Run: `7522be83-bb5e-4b3c-8d4a-8f1966c836e2`
+- Alvo verificado: entrega do dev `763b1ef` (base `41c7679`), no `master`
+- Remoto: o SSH não responde neste sandbox; as leituras de `ls-remote` foram por HTTPS com
+  `-c url."https://github.com/".insteadOf="git@github.com:"` (mesmo procedimento do PO e do dev).
+- Repo sem suíte de testes (`verify: ""` no `.docs/STATUS.md`): a verificação é o estado do git
+  + a leitura do `STATUS.md`, conforme o bloco Verification do card. Todos os cenários são de
+  integração; não há tela, então não há screenshot.
+
+## §1 Árvore, branch e refs locais
+
+```
+$ git -C <repo> status --porcelain
+(sem saída)                                  → árvore limpa
+
+$ git -C <repo> status --porcelain --untracked-files=all
+(sem saída)
+
+$ git -C <repo> branch --format='%(refname:short)'
+master
+
+$ git -C <repo> branch -a
+* master
+  remotes/origin/HEAD -> origin/master
+  remotes/origin/master
+
+$ git -C <repo> for-each-ref --format='%(refname)' refs/heads refs/remotes refs/tags
+refs/heads/master
+refs/remotes/origin/HEAD
+refs/remotes/origin/master
+```
+
+- Nenhum branch `factory/FBR-*` ou `FBR-*` local ou remoto.
+- As "2 remotas" do snapshot eram `origin/master` + `origin/HEAD` (ref simbólico), não um
+  segundo branch real.
+
+## §2 HEAD, histórico e contagens
+
+```
+$ git -C <repo> rev-parse HEAD
+763b1ef2ccb6623e3b5a6556313aa9f43d070888
+
+$ git -C <repo> log --oneline -5
+763b1ef docs: track repository status file
+41c7679 docs: add forensic crypto trading plans
+7ef7ef3 adjust readme
+0543e29 Add initial README.md with project details
+6a83f20 Merge pull request #1 from FernandoMrq/Nethereum
+
+$ git -C <repo> rev-list --count 41c7679
+35
+
+$ git -C <repo> rev-list --count master
+36
+```
+
+`git log --oneline --all` lista os 35 commits originais + o commit novo `763b1ef` (36 no total).
+
+## §3 Ancestralidade, commits perdidos, stash, tags e worktrees
+
+```
+$ git -C <repo> merge-base --is-ancestor 41c7679 master
+exit=0
+
+$ git -C <repo> rev-list --left-right --count origin/master...master
+0	1
+
+$ git -C <repo> fsck --unreachable --no-reflogs
+total: 89
+commits: 5
+blobs: 34
+trees: 50
+
+$ git -C <repo> stash list
+(sem saída)
+
+$ git -C <repo> tag
+(sem saída)
+
+$ git -C <repo> worktree list
+C:/@me/crypto-trading-bot 763b1ef [master]
+```
+
+- Todo commit alcançável em `41c7679` continua alcançável em `master` (35/35 originais).
+- Os 89 objetos soltos pré-existentes (5 commits de fev/2022, 34 blobs, 50 trees) seguem
+  intactos; nenhum `git gc`/`git prune` foi executado.
+- Sem stash, sem tags, um único worktree.
+
+## §4 Remoto
+
+```
+$ git -C <repo> remote -v
+origin  git@github.com:FernandoMrq/crypto-trading-bot.git (fetch)
+origin  git@github.com:FernandoMrq/crypto-trading-bot.git (push)
+
+$ git -C <repo> -c url."https://github.com/".insteadOf="git@github.com:" ls-remote --symref origin HEAD
+ref: refs/heads/master	HEAD
+41c76797757fc2071dc3ceebae60ac288d9aac4b	HEAD
+exit=0
+
+$ git -C <repo> -c url."https://github.com/".insteadOf="git@github.com:" ls-remote --heads origin
+41c76797757fc2071dc3ceebae60ac288d9aac4b	refs/heads/master
+exit=0
+
+$ git -C <repo> -c url."https://github.com/".insteadOf="git@github.com:" ls-remote --tags origin
+(sem saída) exit=0
+
+$ git -C <repo> -c url."https://github.com/".insteadOf="git@github.com:" ls-remote origin
+41c76797757fc2071dc3ceebae60ac288d9aac4b	HEAD
+41c76797757fc2071dc3ceebae60ac288d9aac4b	refs/heads/master
+03cbdf8dfb09380058e28c9d3c8e47602921ca3d	refs/pull/1/head
+607108dafbd071bc46353bb5d626f18c4f98f17a	refs/pull/2/head
+```
+
+- Branch padrão do remoto: `refs/heads/master` — não foi renomeado.
+- `--heads` lista **só** `refs/heads/master` @ `41c7679`.
+- As duas `refs/pull/*/head` são refs de PR do GitHub (somente leitura), **não** branches;
+  por isso não entram no critério "só o master".
+- O remoto está 1 commit atrás do local (`0 1`): o `763b1ef` ainda não foi publicado — push é
+  pendência do dono.
+
+## §5 Commit revisado
+
+```
+$ git -C <repo> show --name-only --format='commit %H%n%s' 763b1ef
+commit 763b1ef2ccb6623e3b5a6556313aa9f43d070888
+docs: track repository status file
+.docs/STATUS.md
+
+$ git -C <repo> diff --stat 41c7679...HEAD
+ .docs/STATUS.md | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+$ git -C <repo> show -s --format='%H%n%an <%ae>%n%s%n%b' 763b1ef
+763b1ef2ccb6623e3b5a6556313aa9f43d070888
+Fernando Marques <author-email>
+docs: track repository status file
+Add .docs/STATUS.md so the working tree stays clean and the repository
+state is auditable from a clone.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+```
+
+Um arquivo, +19/−0, mensagem em inglês no padrão Conventional Commits (`docs:`), com trailer
+de co-autoria.
+
+## §6 Segurança e arquivos ignorados
+
+```
+$ git -C <repo> check-ignore -v --no-index .docs/STATUS.md
+(sem saída) exit=1                           → NÃO é ignorado
+
+$ git -C <repo> status --porcelain --untracked-files=all
+(sem saída)
+```
+
+- `git show --name-only 763b1ef` lista só `.docs/STATUS.md`: nenhum `bin/`, `obj/`, `.exe`,
+  `.env`, chave ou binário entrou no commit.
+- Leitura integral do arquivo (19 linhas): nenhum token, chave, e-mail ou valor pessoal.
+
+## §7 `.docs/STATUS.md`
+
+```
+---
+state: pausado
+next_step: "Start the ai-boundary slice of .docs/plans/2026-09-01-ai-ml-and-llm-advisor.plan.md"
+blocker: ""
+updated: 2026-11-17
+verify: ""
+owner_repo: ""
+---
+
+# Status
+
+## Current focus
+
+MRQ.CryptoBot is a .NET 6 Windows Forms bot that trades BSC tokens through PancakeSwap. The last commit (2026-09-01) added forensic plans for an advisory AI/ML and LLM layer.
+
+## Open cards
+
+| Card | Role | State | Since |
+|---|---|---|---|
+```
+
+```
+$ Test-Path <repo>\.docs\plans\2026-09-01-ai-ml-and-llm-advisor.plan.md
+True
+```
+
+- Seis chaves na ordem do formato `status-md`: `state`, `next_step`, `blocker`, `updated`,
+  `verify`, `owner_repo`.
+- `updated: 2026-11-17` (hoje); `next_step` começa por verbo ("Start") e aponta para um plano
+  que existe no repo.
+- `state: pausado`, `verify: ""`, `blocker: ""`, `owner_repo: ""` inalterados, como o card
+  manda (T4).
+
+## §8 Reflog
+
+```
+$ git -C <repo> reflog -5 --format='%h %gs'
+763b1ef commit: docs: track repository status file
+41c7679 commit: docs: add forensic crypto trading plans
+7ef7ef3 clone: from github.com:FernandoMrq/crypto-trading-bot.git
+```
+
+Sem `reset`, `rebase`, `force`, `stash` ou qualquer reescrita de história.
+
+## §9 Evidência do QA
+
+O commit `docs(qa): add FBR-101 verification evidence` no topo do `master` adiciona apenas
+`.docs/qa/FBR-101/report.md` e `.docs/qa/FBR-101/verification.txt` (docs, produto intocado).
+O hash exato está no comentário de entrega do QA no card.
