@@ -16,15 +16,16 @@ todos:
     executor: general-purpose
     model: sonnet
     effort: high
+    commit: "e36af02 feat(store): add immutable event store with point-in-time reads"
   - id: binance-archive
     content: "Download and verify Binance public kline archives into the store"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
   - id: bsc-pair-collector
     content: "Collect PancakeSwap V2 new pairs and their events through free RPC endpoints with integrity checks"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: sonnet
     effort: high
