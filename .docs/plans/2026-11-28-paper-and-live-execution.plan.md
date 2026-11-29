@@ -19,13 +19,13 @@ todos:
     effort: medium
   - id: keystore-wallet
     content: "Create and load the bot wallet from an encrypted keystore that never exposes the key"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: opus
     effort: high
   - id: pancake-executor
     content: "Build, simulate, and send PancakeSwap V2 swaps with slippage, gas, and recipient limits"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: opus
     effort: high
@@ -424,3 +424,4 @@ Test flow with `--features live`; `implementation-reviewer`, then `production-sa
 | Simulator optimism | Plan 2 model is an approximation | Paper results overstate live | HYPOTHESIS | Paper stores real reserves after each fill; the gate bounds the error |
 | `anvil` not installed | Not checked | Fork tests cannot run | UNKNOWN | Fork tests are opt-in; the slice installs or documents the tool |
 | Key exposure by operator habit | Old repo tracked a database with a `PrivateKey` column | Stolen funds | CONFIRMED (history) | Keystore outside the repo, refusal of in-repo keystores, runbook rule, `.gitignore` entry |
+| Signing with a key that is not the funded wallet | `live::unlock` only checks the decrypted key against the keystore file's own `address` field, which a swapped file also satisfies | Funds sent to or signed from an unintended address | CONFIRMED (design) | `pancake-executor` must, before any signing, require the decrypted address to equal the wallet address from `config/live.toml` and refuse to start otherwise |

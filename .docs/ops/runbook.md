@@ -69,3 +69,37 @@ repository.
 | `daily_summary` | Result and open positions at each UTC day change (event time, so a catch-up emits one per day). | Read it. |
 
 Not implemented yet: the `NoOpinion` spike alert (there is no model strategy to produce it).
+
+# Runbook: bot wallet (feature `live`)
+
+The bot has its own wallet. It is created only by a binary built with `--features live`; the
+default build cannot hold a key or sign.
+
+```bash
+cargo build --release --features live
+cryptobot wallet new [--keystore-dir P] [--password-file F]    # prints only the address
+cryptobot wallet address [--keystore-dir P]                    # reads the address, no password
+cryptobot wallet check [--keystore-dir P] [--password-file F]  # decrypts, verifies, prints the address
+```
+
+- **Where**: `~/.config/cryptobot/keystore/wallet.keystore.json` (directory `0700`, file `0600`).
+  A directory inside a git repository is refused, and `new` never overwrites an existing keystore.
+- **Password**: a hidden prompt (asked twice for `new`, at least 12 bytes), or `--password-file`
+  / `CRYPTOBOT_KEYSTORE_PASSWORD_FILE` naming a file with mode `0600` or stricter (for example a
+  systemd credential). Never a command-line argument or a plain environment variable.
+- **Output**: only the public address. The key is generated locally, encrypted with scrypt
+  (`n=2^18, r=8, p=1`) and AES-128-CTR, and zeroized in memory on drop.
+- **Watch and fund with MetaMask**: import the file (MetaMask > account menu > Import account >
+  type "JSON File" > choose `wallet.keystore.json` > enter the password). Fund only an address
+  verified by decryption: the one `wallet check` prints, or the one MetaMask shows after the
+  import. `wallet address` only reads the stored, unverified `address` field of the file, so
+  never fund from it alone. The cap on the balance is the first risk limit.
+- **Safe file handling**: the keystore and password file are opened without following symlinks
+  and must be regular files owned by you with no group or other access; the keystore directory
+  must be `0700`, owned by you, and outside any git repository (a `.git` file counts).
+- **Backup**: copy the keystore file and remember the password, both kept outside the repository
+  and apart from each other. Losing either loses the funds; there is no recovery.
+- **Never** paste the key, the password or the keystore contents into a chat, an issue, or an AI
+  session. Nothing in the bot asks for them there.
+- Before any signing, the address derived from the decrypted key must equal the keystore address;
+  a mismatch refuses to start.

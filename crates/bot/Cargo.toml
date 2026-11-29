@@ -11,13 +11,14 @@ name = "cryptobot"
 path = "src/main.rs"
 
 [features]
-# Reserved for `crates/live` (keystore, signing, broadcasting); it adds that dependency
-# when it exists. The default build must not contain any signing crate.
-live = []
+# `crates/live` (keystore, signing, broadcasting). The default build must not contain any
+# signing crate.
+live = ["dep:bot-live"]
 
 [dependencies]
 bot-core = { version = "0.1.0", path = "../core" }
 model = { path = "../model" }
+bot-live = { path = "../live", optional = true }
 clap = { version = "4.6.10", features = ["derive"] }
 collect = { version = "0.1.0", path = "../collect" }
 exec = { path = "../exec" }

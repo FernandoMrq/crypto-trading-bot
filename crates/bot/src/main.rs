@@ -2,6 +2,8 @@ mod dataset;
 mod paper;
 mod replay;
 mod report;
+#[cfg(feature = "live")]
+mod wallet;
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -63,6 +65,12 @@ enum Command {
     Resume(paper::ControlArgs),
     /// Replay a finished paper run's span and report how its decisions and fills differ
     PaperCompare(paper::CompareArgs),
+    /// The bot's own encrypted wallet: create it, show its address, verify it
+    #[cfg(feature = "live")]
+    Wallet {
+        #[command(subcommand)]
+        action: wallet::WalletAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -393,6 +401,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Stop(args) => paper::stop(args)?,
         Command::Resume(args) => paper::resume(args)?,
         Command::PaperCompare(args) => paper::compare(args)?,
+        #[cfg(feature = "live")]
+        Command::Wallet { action } => wallet::run(action)?,
     }
     Ok(())
 }

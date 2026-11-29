@@ -19,8 +19,8 @@ const SIGNING_CRATES: [&str; 11] = [
     "bot-live",
 ];
 
-#[test]
-fn default_build_has_no_signing_crate() {
+/// Names of every crate reachable from `cryptobot` through non-dev edges with these features.
+fn reachable_crates(features: &str) -> BTreeSet<String> {
     let version = Command::new(env!("CARGO")).arg("-vV").output().unwrap();
     let host = String::from_utf8(version.stdout)
         .unwrap()
@@ -29,8 +29,9 @@ fn default_build_has_no_signing_crate() {
         .unwrap();
     let out = Command::new(env!("CARGO"))
         .args(["metadata", "--format-version", "1", "--offline"])
-        .args(["--filter-platform", &host, "--manifest-path"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml"))
+        .args(["--filter-platform", &host, "--features", features])
+        .arg("--manifest-path")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
         .output()
         .unwrap();
     assert!(
@@ -77,11 +78,16 @@ fn default_build_has_no_signing_crate() {
             }
         }
     }
-
     assert!(
         seen.contains("exec") && seen.contains("tokio"),
         "the check must see the real dependency tree: {seen:?}"
     );
+    seen.into_iter().map(str::to_owned).collect()
+}
+
+#[test]
+fn default_build_has_no_signing_crate() {
+    let seen = reachable_crates("");
     let found: Vec<_> = SIGNING_CRATES
         .iter()
         .filter(|c| seen.contains(**c))
@@ -90,4 +96,15 @@ fn default_build_has_no_signing_crate() {
         found.is_empty(),
         "signing crates in the default build: {found:?}"
     );
+}
+
+#[test]
+fn live_build_has_the_signing_crates() {
+    let seen = reachable_crates("live");
+    for needed in ["bot-live", "k256", "scrypt"] {
+        assert!(
+            seen.contains(needed),
+            "{needed} missing from the live build"
+        );
+    }
 }
