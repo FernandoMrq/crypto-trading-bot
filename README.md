@@ -1,162 +1,42 @@
-# MRQ.CryptoBot
+# cryptobot
 
-Automated trading bot for Binance Smart Chain (BSC) with a Windows Forms UI and a layered architecture.
+Research and trading bot for newly launched BSC tokens on PancakeSwap V2, written in Rust.
 
-## Overview
+The goal is evidence first: collect data locally, replay it as if it were live without
+seeing the future, and only then trade with small, capped amounts. Nothing here promises
+a return; a replay that shows no edge is a valid outcome.
 
-MRQ.CryptoBot is a desktop app built with **.NET 6 / C#** that automates buying and selling tokens on BSC through **PancakeSwap**. It monitors prices in real time, executes orders based on configurable rules, and keeps a local history of operations.
+## Status
 
-### Key features
+| Capability | State |
+|---|---|
+| Rust workspace, domain types (`Cursor`, integer `Amount`) | implemented |
+| Local immutable data store | [planned] |
+| Binance kline and BSC pair collectors | [planned] |
+| No-lookahead replay, cost model, risk engine | [planned] |
+| Numeric signal model, Laya advisor evaluation | [planned] |
+| Paper trading, alerts, kill switch | [planned] |
+| Encrypted bot wallet and live trading behind a gate | [planned] |
 
-- Automated buy/sell of BSC tokens (PancakeSwap)
-- Real-time price and liquidity monitoring
-- Control of slippage, gas limit, and balance limits
-- Locally encrypted wallet (secure login/logout)
-- **Moralis** integration for market data
-- **BSCScan** integration for current token values
-- **Telegram** notifications *(planned)*
-- Latency checks against the blockchain and the internet
-- Local persistence with **SQLite** via Entity Framework Core
-- Log of executed operations to a local file
+Plans: [`.docs/plans/`](.docs/plans/). Current focus: [`.docs/STATUS.md`](.docs/STATUS.md).
 
----
+## Build
 
-## Architecture
-
-The solution uses a layered architecture with clear separation of concerns:
-
-```
-┌──────────────────────────────────────────────────┐
-│                0 - Client (WinForms)              │
-└──────────────────────┬───────────────────────────┘
-                       │
-┌──────────────────────▼───────────────────────────┐
-│              1 - Core                             │
-│  ┌─────────────┐  ┌──────────┐  ┌─────────────┐  │
-│  │ Application │→ │ Business │→ │   Domain    │  │
-│  └─────────────┘  └──────────┘  └──────┬──────┘  │
-│                                         │         │
-│                                  ┌──────▼──────┐  │
-│                                  │   Shared    │  │
-│                                  └─────────────┘  │
-└──────────────────────────────────────────────────┘
-                       │
-        ┌──────────────┼──────────────┐
-        │              │              │
-┌───────▼──────┐ ┌─────▼──────┐      │
-│ 2 - Adapter  │ │ Repository │      │
-│  (Nethereum, │ │  (EF Core) │      │
-│   Moralis)   │ └────────────┘      │
-└──────────────┘                     │
-        │                            │
-┌───────▼─────────────────────────── ▼──┐
-│             3 - Infra (DI / IoC)      │
-└───────────────────────────────────────┘
-```
-
-### Module dependencies
-
-| Module | Depends on |
-|--------|------------|
-| `MetaMask.Client` | Application |
-| `MetaMask.Application` | Business |
-| `MetaMask.Business` | Domain, Integration, Repository |
-| `MetaMask.Domain` | Shared |
-| `MetaMask.Shared` | — |
-| `MetaMask.Integration` | Domain |
-| `MetaMask.Repository` | Domain |
-
-> Full details: [`Dependencia.md`](./Dependencia.md) and [`Arquitetura.md`](./Arquitetura.md).
-
----
-
-## Technologies
-
-| Technology | Role |
-|------------|------|
-| .NET 6 / C# | Main platform |
-| Windows Forms | Desktop UI |
-| [Nethereum](https://nethereum.com/) | BSC contract interaction |
-| [Moralis](https://moralis.io/) | Token price/balance data |
-| Entity Framework Core + SQLite | Local persistence |
-| Microsoft.Extensions.DependencyInjection | Dependency injection |
-| BSCScan API | Current token values |
-
----
-
-## Prerequisites
-
-- [.NET 6 SDK](https://dotnet.microsoft.com/download/dotnet/6.0)
-- Windows (the UI targets `net6.0-windows` / Windows Forms)
-- Visual Studio 2022 or later (recommended)
-- External library **`MRQ.ReturnContent`** — must be available at `..\Library\MRQ.ReturnContent\` relative to the repository root
-
----
-
-## How to run
-
-1. Clone the repository:
+Requires the Rust toolchain pinned in `rust-toolchain.toml`.
 
 ```bash
-git clone <repository-url>
-cd MRQ.CryptoBot
+cargo build
+cargo run -p cryptobot -- --version
 ```
 
-2. Ensure the `MRQ.ReturnContent` library is on the expected path (`..\Library\MRQ.ReturnContent\`).
-
-3. Restore packages and build the solution:
+## Test
 
 ```bash
-dotnet restore MRQ.CryptoBot.sln
-dotnet build MRQ.CryptoBot.sln
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
-4. Run the client project:
+## History
 
-```bash
-dotnet run --project "0 - Client/MetaMask.Client/MRQ.CryptoBot.Client.csproj"
-```
-
-Or open `MRQ.CryptoBot.sln` in Visual Studio and press **F5**.
-
----
-
-## Directory layout
-
-```
-MRQ.CryptoBot/
-├── 0 - Client/
-│   └── MetaMask.Client/          # WinForms project (UI)
-├── 1 - Core/
-│   ├── MRQ.CryptoBot.Application/
-│   ├── MRQ.CryptoBot.Business/
-│   ├── MRQ.CryptoBot.Domain/
-│   └── MRQ.CryptoBot.Shared/
-├── 2 - Adapter/
-│   ├── MRQ.CryptoBot.Integration/ # Nethereum, Moralis, PancakeSwap
-│   └── MRQ.CryptoBot.Repository/  # EF Core + SQLite
-├── 3 - Infra/                     # DI / IoC wiring
-├── 4 - Tests/
-│   └── PancakeSwapAdapterTest/
-├── Arquitetura.md                 # API sketch and orchestrators
-├── Dependencia.md                 # Module dependency graph
-└── MRQ.CryptoBot.sln
-```
-
----
-
-## Tests
-
-```bash
-dotnet test MRQ.CryptoBot.sln
-```
-
-Tests live under `4 - Tests/PancakeSwapAdapterTest/`.
-
----
-
-## Conventions
-
-- Methods should return via **`ReturnContent`** (pattern from the external library).
-- Asynchronous operations follow `Async` / `await`.
-- Business rules live in **Business** only; external adapters belong in **Integration**.
+Before 2026-11 this repository held a .NET 6 WinForms bot. It was removed; git history keeps it.
+Its tracked SQLite database had a wallet table with a private-key column, so any wallet used
+with that version must be treated as exposed.

@@ -1,0 +1,17 @@
+[package]
+name = "cryptobot"
+description = "Command-line entry point for the trading bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cryptobot"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+
+[lints]
+workspace = true

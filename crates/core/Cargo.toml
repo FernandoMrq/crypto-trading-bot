@@ -1,0 +1,15 @@
+[package]
+name = "bot-core"
+description = "Domain types for the trading bot: no IO, no async, no network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "bot_core"
+
+[dependencies]
+
+[lints]
+workspace = true

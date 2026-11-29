@@ -1,9 +1,9 @@
 ---
-state: pausado
-next_step: "Start the ai-boundary slice of .docs/plans/2026-09-01-ai-ml-and-llm-advisor.plan.md"
+state: em andamento
+next_step: "Slice event-store of .docs/plans/2026-11-28-rust-foundation-and-market-data.plan.md"
 blocker: ""
-updated: 2026-11-17
-verify: ""
+updated: 2026-11-29
+verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
 owner_repo: ""
 ---
 
@@ -11,7 +11,12 @@ owner_repo: ""
 
 ## Current focus
 
-MRQ.CryptoBot is a .NET 6 Windows Forms bot that trades BSC tokens through PancakeSwap. The last commit (2026-09-01) added forensic plans for an advisory AI/ML and LLM layer.
+Rust rewrite of the BSC/PancakeSwap new-pair bot. The .NET solution was removed. Four plans run in order:
+
+1. `2026-11-28-rust-foundation-and-market-data.plan.md` — workspace and local data (active)
+2. `2026-11-28-faithful-replay-and-baselines.plan.md` — no-lookahead replay and baselines
+3. `2026-11-28-signal-model-and-laya-advisor.plan.md` — numeric model, Laya evaluation, holdout verdict
+4. `2026-11-28-paper-and-live-execution.plan.md` — paper trading, wallet, gated live trading
 
 ## Open cards
 
