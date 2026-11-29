@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Plan 4 live-gate after the executor audit; plan 3 laya-evaluation and holdout-verdict once data exists"
+next_step: "Plan 4 live-gate: fork test (needs anvil, operator ok to install Foundry) and 14 days / 100 trades of paper (started 2026-11-29); plan 3 retrain, laya-evaluation and holdout-verdict once snapshot data exists"
 blocker: "Plan 3 waits for data: >= 5,000 win/loss/unsellable items with token snapshots (about one week of collection), then a real holdout period in config/holdout.toml"
 updated: 2026-11-29
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
