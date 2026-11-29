@@ -1,17 +1,25 @@
-# Live trading configuration. Nothing here can send by itself: sending also needs the gate
-# token the `live-gate` slice issues once its checklist (verdict, paper period, fill error,
-# kill-switch exercise, operator sign-off) holds. The token binds every value below, so changing
-# a cap invalidates it. Amounts are wei (1 BNB = 1000000000000000000).
+# Live trading configuration. Nothing here can send by itself: sending also needs
+# `gate_signature`, the operator's approval. `cryptobot live approve` makes it with the bot
+# wallet's key (so it needs the keystore password) over every other value in this file; any change
+# to the file invalidates it. Approve only once the live-gate checklist (verdict, paper period, fill
+# error, kill-switch exercise, operator sign-off) holds. Amounts are wei (1 BNB = 1e18 wei).
 enabled = false
-gate_token = ""
+gate_signature = ""
 chain_id = 56
-# The funded bot wallet (`cryptobot wallet address`). Signing refuses unless the decrypted key
+# The funded bot wallet (`cryptobot wallet check`). Signing refuses unless the decrypted key
 # derives exactly this address.
 wallet_address = ""
-# "public" sends to the node used for reads. "private" is for a protected endpoint chosen by the
-# operator (free ones at the time of writing: https://rpc-bsc.48.club, https://bsc.blockrazor.xyz;
-# not verified by a live send). A failed private submission never falls back to public.
+# "public" sends to `submit_url` as an ordinary node. "private" is for a protected endpoint chosen
+# by the operator (free ones at the time of writing: https://rpc-bsc.48.club,
+# https://bsc.blockrazor.xyz; not verified by a live send), which must not be a read host. Sending
+# goes to `submit_url` only, once: no retry and no failover, public or private.
 submission = "public"
+submit_url = "https://bsc-dataseed.bnbchain.org"
+# Every chain read (checks, simulation, nonce, receipts), tried in order. No credentials here.
+read_urls = ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed1.defibit.io"]
+journal_dir = "~/.local/state/cryptobot/live"
+# The flag `cryptobot stop` sets and `cryptobot resume` clears (default data dir).
+kill_switch_dir = "~/.local/share/cryptobot/paper"
 # First-stage caps, proposals the operator confirms at the gate.
 # 0.01 BNB per buy.
 max_spend_per_trade_wei = 10000000000000000
@@ -19,10 +27,23 @@ max_spend_per_trade_wei = 10000000000000000
 max_wallet_balance_wei = 100000000000000000
 # 0.005 BNB must remain after a buy so an open position can always be sold.
 gas_reserve_wei = 5000000000000000
-# 5 gwei.
+# 5 gwei, the cancel cap; swaps and approvals stay under 8/9 of it (about 4.44 gwei).
 max_gas_price_wei = 5000000000
 max_gas_limit = 500000
 swap_gas_limit = 350000
 approve_gas_limit = 70000
 # Minimum output is the expected output (after reserves and token tax) less this slippage.
 max_slippage_bps = 500
+# Highest token tax a swap is quoted with (a measured tax always wins over the caller's).
+max_tax_bps = 500
+# 0.05 BNB: buys stop once today's (UTC) net BNB outflow in the journal plus the next spend would
+# pass this. An open position counts as lost until it is sold.
+daily_loss_wei = 50000000000000000
+# An intent with more than this left to live is refused.
+max_ttl_ms = 60000
+# A receipt counts once it is this many blocks deep and at or below the finalized block.
+confirm_blocks = 15
+# sha256 of config/verdict.json and of the signed .docs/ops/live-enablement.md
+# (`sha256sum <file>`); both are bound by the approval.
+verdict_sha256 = ""
+checklist_sha256 = ""

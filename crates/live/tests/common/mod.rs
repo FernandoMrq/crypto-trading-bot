@@ -50,6 +50,10 @@ pub struct ChainState {
     pub pair: Address,
     pub wallet: Address,
     pub mined_count: u64,
+    /// The wallet's transaction count at the finalized block.
+    pub final_count: u64,
+    pub head: u64,
+    pub finalized: u64,
     pub pool: BTreeMap<String, (u64, Vec<u8>)>,
     pub receipts: BTreeMap<String, Value>,
     pub sim_error: Option<String>,
@@ -94,6 +98,9 @@ impl Fake {
             pair,
             wallet,
             mined_count: 0,
+            final_count: 0,
+            head: 100,
+            finalized: 100,
             pool: BTreeMap::new(),
             receipts: BTreeMap::new(),
             sim_error: None,
@@ -104,10 +111,10 @@ impl Fake {
     }
 
     pub fn anchors() -> Anchors {
-        Anchors {
-            router: hex::encode(keccak(b"router")),
-            factory: hex::encode(keccak(b"factory")),
-        }
+        Anchors::new(
+            hex::encode(keccak(b"router")),
+            hex::encode(keccak(b"factory")),
+        )
     }
 
     pub fn with<T>(&self, f: impl FnOnce(&mut ChainState) -> T) -> T {
@@ -118,26 +125,45 @@ impl Fake {
         self.with(|s| s.sends.clone())
     }
 
-    /// Mines `hash` (it must be in the pool): count moves past its nonce and a receipt appears.
+    /// Mines `hash` (it must be in the pool) and lets the chain finalize past it: count moves
+    /// past its nonce and a final receipt appears.
     pub fn mine(&self, hash: &str, success: bool, logs: Vec<Value>) {
+        self.mine_unfinal(hash, success, logs);
+        self.finalize();
+    }
+
+    /// Mines `hash` in a new head block that is not finalized.
+    pub fn mine_unfinal(&self, hash: &str, success: bool, logs: Vec<Value>) {
         self.with(|s| {
             let (nonce, _) = s.pool.remove(hash).expect("transaction is in the pool");
             s.mined_count = s.mined_count.max(nonce + 1);
             s.pool.retain(|_, (n, _)| *n != nonce);
+            s.head += 1;
             s.receipts.insert(
                 hash.to_owned(),
-                json!({"status": if success {"0x1"} else {"0x0"}, "blockNumber": "0x64",
+                json!({"status": if success {"0x1"} else {"0x0"},
+                    "blockNumber": format!("{:#x}", s.head),
                     "gasUsed": "0x30d40", "effectiveGasPrice": "0x3b9aca00", "logs": logs}),
             );
         });
     }
 
-    /// Another transaction (not ours) takes `nonce`.
+    /// Twenty blocks pass and everything mined so far is finalized.
+    pub fn finalize(&self) {
+        self.with(|s| {
+            s.head += 20;
+            s.finalized = s.head;
+            s.final_count = s.mined_count;
+        });
+    }
+
+    /// Another transaction (not ours, not journaled) takes `nonce`, and it is finalized.
     pub fn mine_foreign(&self, nonce: u64) {
         self.with(|s| {
             s.mined_count = s.mined_count.max(nonce + 1);
             s.pool.retain(|_, (n, _)| *n != nonce);
         });
+        self.finalize();
     }
 
     pub fn forget(&self, hash: &str) {
@@ -162,12 +188,20 @@ impl Fake {
             "eth_gasPrice" => Ok(json!(format!("{:#x}", s.gas_price))),
             "eth_getTransactionCount" => {
                 let pending = s.pool.values().map(|(n, _)| n + 1).max().unwrap_or(0);
-                let n = if p[1] == "pending" {
-                    s.mined_count.max(pending)
-                } else {
-                    s.mined_count
+                let n = match p[1].as_str() {
+                    Some("pending") => s.mined_count.max(pending),
+                    Some("finalized") => s.final_count,
+                    _ => s.mined_count,
                 };
                 Ok(json!(format!("{n:#x}")))
+            }
+            "eth_getBlockByNumber" => {
+                let n = if p[0] == "finalized" {
+                    s.finalized
+                } else {
+                    s.head
+                };
+                Ok(json!({"number": format!("{n:#x}")}))
             }
             "eth_call" => Self::eth_call(&s, &p[0]),
             "eth_sendRawTransaction" => {
@@ -379,6 +413,10 @@ enabled = true
 chain_id = 56
 wallet_address = "WALLET"
 submission = "public"
+submit_url = "https://submit.invalid"
+read_urls = ["https://read.invalid"]
+journal_dir = "JOURNAL"
+kill_switch_dir = "KILL"
 max_spend_per_trade_wei = 10000000000000000
 max_wallet_balance_wei = 100000000000000000
 gas_reserve_wei = 5000000000000000
@@ -387,6 +425,9 @@ max_gas_limit = 500000
 swap_gas_limit = 350000
 approve_gas_limit = 70000
 max_slippage_bps = 500
+daily_loss_wei = 50000000000000000
+verdict_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+checklist_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
 "#;
 
 pub struct Bed {
@@ -438,11 +479,15 @@ impl Bed {
         self.config_with(|_| {})
     }
 
+    /// The test config with `edit` applied, then approved by the bed's wallet.
     pub fn config_with(&self, edit: impl FnOnce(&mut LiveConfig)) -> LiveConfig {
-        let text = CONFIG.replace("WALLET", &self.wallet_address.to_lower_hex());
+        let text = CONFIG
+            .replace("WALLET", &self.wallet_address.to_lower_hex())
+            .replace("JOURNAL", self.journal_dir().to_str().unwrap())
+            .replace("KILL", self.kill_dir().to_str().unwrap());
         let mut cfg = LiveConfig::from_toml(&text).unwrap();
         edit(&mut cfg);
-        cfg.gate_token = cfg.expected_gate_token();
+        cfg.gate_signature = live::approve(&cfg, &self.wallet()).unwrap();
         cfg
     }
 
@@ -498,12 +543,14 @@ impl Bed {
     }
 }
 
-pub fn approved() -> RiskDecision {
+/// An approved risk decision for `intent`.
+pub fn approved(intent: &OrderIntent) -> RiskDecision {
     RiskDecision {
         approved: true,
         rule_version: "t".into(),
         reason: None,
         checks: Vec::new(),
+        intent: intent.clone(),
     }
 }
 

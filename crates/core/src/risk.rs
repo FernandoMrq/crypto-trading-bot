@@ -76,6 +76,8 @@ pub struct RiskDecision {
     /// The first failed check's reason; `None` when approved.
     pub reason: Option<RejectReason>,
     pub checks: Vec<Check>,
+    /// The intent this decision is about; an executor refuses the decision for any other.
+    pub intent: OrderIntent,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +145,7 @@ impl RiskEngine {
             rule_version: self.config.rule_version.clone(),
             reason: r.reason,
             checks: r.checks,
+            intent: intent.clone(),
         }
     }
 

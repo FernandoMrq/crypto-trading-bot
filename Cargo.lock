@@ -428,6 +428,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "bot-core",
+ "bot-live",
  "ctr",
  "exec",
  "getrandom 0.4.3",

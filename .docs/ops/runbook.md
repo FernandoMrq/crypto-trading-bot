@@ -107,29 +107,71 @@ cryptobot wallet check [--keystore-dir P] [--password-file F]  # decrypts, verif
 # Runbook: live transaction path (feature `live`)
 
 Nothing in this repository sends a transaction by itself. `live::Executor` is the only code that
-broadcasts, and it refuses to start unless `config/live.toml` has `enabled = true` **and** a
-`gate_token` that matches the configuration (issued by the live gate, which also binds every cap:
-changing one invalidates the token). The shipped file has `enabled = false`.
+broadcasts (a test checks `send_raw` has one caller), and it refuses to start unless
+`config/live.toml` has `enabled = true` **and** a `gate_signature` that the bot wallet made over
+that exact file. The signature covers every other value in it (caps, chain id, wallet,
+submission mode and `submit_url`, `read_urls`, journal and kill-switch directories,
+`max_tax_bps`, `daily_loss_wei`, `max_ttl_ms`, `confirm_blocks`, `verdict_sha256`,
+`checklist_sha256`), so any edit, a raised cap included, needs a new approval. The shipped file
+has `enabled = false` and no signature. There is no `live run` yet; it belongs to the live-gate
+slice.
 
 ```bash
-cryptobot live status [--live-config config/live.toml] [--journal-dir D]   # config verdict, journal counts
-cryptobot live reconcile [--rpc-config config/rpc.toml] [--journal-dir D]  # reads the chain, never sends
+cryptobot live status  [--live-config config/live.toml] [--journal-dir D]  # verdict, journal counts; read-only
+cryptobot live reconcile [--live-config ...] [--journal-dir D]             # reads the chain, never sends
+cryptobot live approve [--live-config ...] [--keystore-dir K] [--password-file F]
+cryptobot live cancel <key> [--live-config ...] [--keystore-dir K] [--password-file F]
 ```
 
-- **Journal**: `~/.local/state/cryptobot/live/journal.jsonl` (append-only, `fsync` per record,
-  `0700` directory, one writer enforced by `journal.lock`). Never edit it; a damaged line before
-  the last one stops the bot.
+- **Approve** (the operator's sign-off, needs the keystore password): fill in the config
+  (`enabled = true`, `wallet_address`, `verdict_sha256 = sha256sum config/verdict.json`,
+  `checklist_sha256 = sha256sum .docs/ops/live-enablement.md`), run `live approve`, and paste the
+  one line it prints (`gate_signature = "0x…"`) into the file. It prints nothing else. `live
+  status` then says `sending: allowed`. Approve only once the live-gate checklist holds; the bot
+  does not yet check the two files against their hashes.
+- **Journal**: `journal_dir`, default `~/.local/state/cryptobot/live/journal.jsonl` (append-only,
+  `fsync` per record, `0700` directory, one writer enforced by `journal.lock`). Never edit it: any
+  complete line that does not parse stops the bot; only an unterminated last line (a crash
+  mid-write) is cut off at the next writer's start. After a failed write the process refuses to
+  write again until restarted. `live status` reads it without the lock and changes nothing, so it
+  is safe while the bot runs.
+- **Kill switch**: `kill_switch_dir`, by default the flag `cryptobot stop` sets and `cryptobot
+  resume` clears. Set, it stops buys; reconciliation, sells and cancels continue.
+- **Caps the executor enforces itself**: per-trade spend, wallet balance, gas reserve, gas price
+  (swaps and approvals at most 8/9 of `max_gas_price_wei`, so a cancel's 12.5% bump still fits),
+  gas limits, slippage, `max_tax_bps` (a measured tax from the order's snapshot always wins over
+  the caller's value), `max_ttl_ms`, and `daily_loss_wei`: buys stop once the UTC day's net BNB
+  outflow in the journal (buy spends and gas, less sell proceeds) plus the next spend would pass
+  it, so an open position counts as lost until it is sold. The risk decision must be the one made
+  for exactly the intent submitted.
 - **Restart**: run `reconcile` (the executor refuses new transactions while any entry is
-  unresolved). `prepared` entries close as `crashed_before_signing`; `signed` and `unknown`
-  entries are resolved from the receipt, from the wallet's transaction count (`replaced`), or
-  after intent expiry plus 2 minutes as `dropped`. Reconciliation never re-broadcasts.
-- **Stuck transaction** (`Stuck` in the reconcile report): `Executor::cancel` replaces it with a
-  zero-value self-transfer at the same nonce under `max_gas_price_wei`.
+  unresolved). It checks the chain id first. A receipt counts only once it is at or below the
+  `finalized` block and `confirm_blocks` (15) deep; until then the entry stays pending.
+  `prepared` entries close as `crashed_before_signing`; `signed` and `unknown` entries are
+  resolved from a final receipt, as `replaced` when a journaled cancel at the same nonce has a
+  final receipt, or after intent expiry plus 2 minutes as `dropped`. Reconciliation never
+  re-broadcasts. The next send also refuses unless the chain's transaction count is exactly the
+  journal's next nonce.
+- **`foreign_nonce_use`** (in the reconcile report or `live status`): the wallet's nonce was used
+  by a transaction the journal never signed. The kill switch is set and the entry stays open, so
+  nothing more is sent. Treat the key as compromised: move the funds out with MetaMask, create a
+  new wallet and start a new journal directory. The bot cannot clear this by itself.
+- **Stuck transaction** (`Stuck` in the reconcile report): `cryptobot live cancel <key>` (the key
+  as `live status` lists it) replaces it with a zero-value transfer to the wallet itself at the
+  same nonce, under `max_gas_price_wei`. It only works through an approved config, after the
+  intent's deadline plus 2 minutes, while the nonce is still unused, and only for that one entry;
+  it asks for the keystore password. The next `reconcile` records which of the two landed.
+- **Submission**: one endpoint, `submit_url`, one attempt: no retry and no failover, public or
+  private. An uncertain send is `unknown` until `reconcile` resolves it. With `submission =
+  "private"`, `submit_url` must not be one of the `read_urls` hosts.
 - **Protected endpoints** (checked 2026-11-29 by documentation only, no transaction sent): free
   BSC private-submission endpoints exist: 48 Club `https://rpc-bsc.48.club` and BlockRazor
-  `https://bsc.blockrazor.xyz` (no authentication). Neither was exercised; set `submission =
-  "private"` only after a supervised test on the fork. A failed private submission never falls
-  back to the public endpoint.
+  `https://bsc.blockrazor.xyz` (no authentication). Neither was exercised, and a local fork cannot
+  exercise them (anvil only sees what is sent to it): the first private submission is a real one,
+  so make it with the smallest cap.
+- **Redaction**: endpoint URLs are cut to scheme and host in every journal reason and CLI error,
+  but keep credentials out of `config/live.toml` anyway (it is in the repository).
 - **Fork tests** (`anvil` is not installed here): start `anvil --fork-url <BSC RPC> --chain-id 56
   --port 8545`, then `FORK_RPC_URL=http://127.0.0.1:8545 cargo test -p bot-live --test fork --
-  --ignored`. The test panics unless the URL host is `127.0.0.1` or `localhost`.
+  --ignored`. The test panics unless the URL host is `127.0.0.1` or `localhost`. It mines extra
+  blocks so receipts become final; it exercises public submission to the fork only.

@@ -217,12 +217,24 @@ impl SecretKey {
     fn address(&self) -> Result<Address, WalletError> {
         let key = k256::SecretKey::from_slice(&*self.0)
             .map_err(|_| WalletError::Malformed("private key"))?;
-        let point = key.public_key().to_sec1_point(false);
-        let hash = Keccak256::digest(&point.as_bytes()[1..]);
-        let mut out = [0u8; 20];
-        out.copy_from_slice(&hash[12..]);
-        Ok(Address(out))
+        Ok(address_of(&key.public_key().to_sec1_point(false)))
     }
+}
+
+fn address_of(uncompressed: &k256::Sec1Point) -> Address {
+    let hash = Keccak256::digest(&uncompressed.as_bytes()[1..]);
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&hash[12..]);
+    Address(out)
+}
+
+/// The address whose key produced `r || s` (with recovery parity `odd`) over `digest`; `None`
+/// for a signature that recovers no key.
+pub(crate) fn recover(digest: &[u8; 32], rs: &[u8; 64], odd: bool) -> Option<Address> {
+    let sig = k256::ecdsa::Signature::from_slice(rs).ok()?;
+    let id = k256::ecdsa::RecoveryId::new(odd, false);
+    let key = k256::ecdsa::VerifyingKey::recover_from_prehash(digest, &sig, id).ok()?;
+    Some(address_of(&key.as_affine().to_sec1_point(false)))
 }
 
 impl fmt::Debug for SecretKey {
@@ -245,7 +257,7 @@ impl Wallet {
 
     /// Deterministic (RFC 6979), low-s ECDSA over `digest`: returns `r || s` and whether the
     /// recovery id is odd. The signing key lives only for this call and zeroizes on drop.
-    pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<([u8; 64], bool), WalletError> {
+    pub(crate) fn sign_digest(&self, digest: &[u8; 32]) -> Result<([u8; 64], bool), WalletError> {
         let key = k256::ecdsa::SigningKey::from_slice(&*self.key.0)
             .map_err(|_| WalletError::Malformed("private key"))?;
         let (sig, recovery) = key.sign_prehash_recoverable(digest);

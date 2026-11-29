@@ -122,20 +122,25 @@ async fn buy_approve_and_sell_cake_on_a_local_fork() {
     .await
     .unwrap();
     let pair = Address::from_bytes(pair[12..32].try_into().unwrap());
-    let d = approved();
     let mut intent = bed.intent(Side::Buy, 10_000_000_000_000_000, 1);
     intent.token = token.to_lower_hex();
     intent.pair = pair.to_lower_hex();
     intent.expiry_ms = now + 60_000;
+    // anvil mines each transaction at once; receipts count only once final, so push the
+    // finalized block past it (zero seconds apart, so the next swap's deadline still holds)
+    let finalize = || node.call("anvil_mine", json!(["0x100", "0x0"]));
 
+    let d = approved(&intent);
     ex.submit(&Order {
         intent: &intent,
         decision: &d,
         step: Step::Swap,
+        snapshot: None,
         tax_bps: 0,
     })
     .await
     .unwrap();
+    finalize().await.unwrap();
     assert_eq!(ex.reconcile().await.unwrap()[0].outcome, Outcome::Confirmed);
     let held = positions(ex.journal())[&token.to_lower_hex()];
     assert!(held > 0, "the buy delivered no CAKE");
@@ -144,23 +149,19 @@ async fn buy_approve_and_sell_cake_on_a_local_fork() {
     sell.side = Side::Sell;
     sell.max_spend = bot_core::Amount(held);
     sell.input_cursor.seq = 2;
-    ex.submit(&Order {
-        intent: &sell,
-        decision: &d,
-        step: Step::Approve,
-        tax_bps: 0,
-    })
-    .await
-    .unwrap();
-    assert_eq!(ex.reconcile().await.unwrap()[0].outcome, Outcome::Confirmed);
-    ex.submit(&Order {
-        intent: &sell,
-        decision: &d,
-        step: Step::Swap,
-        tax_bps: 0,
-    })
-    .await
-    .unwrap();
-    assert_eq!(ex.reconcile().await.unwrap()[0].outcome, Outcome::Confirmed);
+    let d = approved(&sell);
+    for step in [Step::Approve, Step::Swap] {
+        ex.submit(&Order {
+            intent: &sell,
+            decision: &d,
+            step,
+            snapshot: None,
+            tax_bps: 0,
+        })
+        .await
+        .unwrap();
+        finalize().await.unwrap();
+        assert_eq!(ex.reconcile().await.unwrap()[0].outcome, Outcome::Confirmed);
+    }
     assert_eq!(positions(ex.journal())[&token.to_lower_hex()], 0);
 }

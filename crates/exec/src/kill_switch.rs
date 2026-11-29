@@ -24,6 +24,10 @@ impl KillSwitch {
         }
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Fail-closed: a flag that cannot be inspected counts as set.
     pub fn is_set(&self) -> bool {
         match std::fs::metadata(self.dir.join(FLAG)) {

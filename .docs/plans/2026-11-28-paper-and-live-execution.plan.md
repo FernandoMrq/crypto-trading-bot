@@ -17,12 +17,14 @@ todos:
     executor: general-purpose
     model: sonnet
     effort: medium
+    commit: "823d3d4 feat(exec): add paper trading with an audit log and kill switch"
   - id: keystore-wallet
     content: "Create and load the bot wallet from an encrypted keystore that never exposes the key"
     status: completed
     executor: general-purpose
     model: opus
     effort: high
+    commit: "e2dd632 feat(live): add an encrypted wallet the bot owns"
   - id: pancake-executor
     content: "Build, simulate, and send PancakeSwap V2 swaps with slippage, gas, and recipient limits"
     status: completed
@@ -35,6 +37,7 @@ todos:
     executor: general-purpose
     model: sonnet
     effort: high
+    commit: "436bdc6 feat(live): add a gated pancakeswap executor with a crash-safe journal"
   - id: live-gate
     content: "Block live trading until evidence, caps, and operator sign-off are present"
     status: in_progress
@@ -381,6 +384,11 @@ Make live trading impossible to start by accident or without evidence, and small
 - A live session writes a daily comparison of live fills against paper fills; divergence beyond the bound sets the kill switch.
 - `.docs/ops/live-enablement.md` is the signed checklist. `README.md` separates implemented from planned capability and makes no profit claim.
 - Tests: each missing item blocks the start, the caps are enforced, divergence triggers the kill switch.
+  - Prerequisite, done (2026-11-29, security audit of `pancake-executor` and `nonce-and-reconciliation`, not committed yet): broadcast only through `Executor::submit`/`cancel` (signing, `send_raw`, journal writes `pub(crate)`; test hooks behind the `test-hooks` feature, which the `cryptobot` live build cannot reach; both checked by tests in `crates/bot/tests/no_signer.rs`).
+  - Prerequisite, done: the gate token is now `gate_signature`, an EIP-191 signature by the bot wallet over a digest of the whole `config/live.toml` (caps, chain id, wallet, submission mode and `submit_url`, `read_urls`, journal and kill-switch dirs, `max_tax_bps`, `daily_loss_wei`, `max_ttl_ms`, `confirm_blocks`, `verdict_sha256`, `checklist_sha256`), made by `cryptobot live approve` with the keystore password and verified by ecrecover at start; any edit invalidates it. The two sha256 fields are bound but not yet checked against the files: that check belongs to this slice.
+  - Prerequisite, done: `max_tax_bps` (measured tax wins), `daily_loss_wei` from the journal (net BNB outflow per UTC day), risk decision bound to its intent, `max_ttl_ms`, saturating deadline arithmetic, swap gas price at most 8/9 of the cancel cap, signer recovered before `signed`, calldata read-back equal to what was built.
+  - Prerequisite, done: reconciliation checks the chain id first, accepts only final receipts (`finalized` block, `confirm_blocks` deep), records `foreign_nonce_use` with the kill switch set instead of guessing `replaced`, and the next nonce must equal the journal's; the journal poisons itself after a failed append and treats any complete unparsable line as corrupt; `live status` is read-only; endpoint URLs are redacted in journal reasons and CLI errors; one submit endpoint, no failover, never a read host when private; `cryptobot live cancel <key>`; runbook corrected.
+  - Still required before the first live send: run the fork test (`cargo test -p bot-live --test fork -- --ignored` against a local `anvil` fork); it compiles but has never run on this machine (`anvil` not installed), and its finality step (`anvil_mine`) is unverified.
 
 **Files to read (context budget)**
 

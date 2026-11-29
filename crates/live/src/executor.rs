@@ -5,22 +5,27 @@
 //! bytecode are the pinned ones. [`Executor::submit`] then runs the send checklist, in this order:
 //!
 //! 1. buys only: the kill switch is clear;
-//! 2. the risk decision is `approved`;
+//! 2. the risk decision is `approved` and is the decision for exactly this intent;
 //! 3. the idempotency key is new, and no earlier transaction is unresolved;
-//! 4. preflight (`preflight::plan`): deadline, caps, gas price, balances, fresh reserves and the
-//!    minimum output, allowance, allowlist over the final calldata;
-//! 5. `prepared` is journaled; the nonce is taken from the chain and checked against the journal;
-//! 6. the transaction is signed and `eth_call`-simulated with exactly its own fields;
-//! 7. `signed` (nonce, hash, raw bytes) is journaled and fsynced;
-//! 8. buys only: the kill switch and the deadline are checked once more;
-//! 9. broadcast through the submission endpoint, and `submitted` (with `public` or `private`) is
-//!    journaled. A failed private submission never falls back to the public endpoint.
+//! 4. buys only: the UTC day's net BNB outflow in the journal plus this spend is within
+//!    `daily_loss_wei`;
+//! 5. preflight (`preflight::plan`): deadline and `max_ttl_ms`, token tax (the measured one when the
+//!    order carries a snapshot), caps, gas price, balances, fresh reserves and the minimum output,
+//!    allowance, allowlist and read-back over the final calldata;
+//! 6. `prepared` is journaled; the nonce is taken from the chain and must be the journal's next;
+//! 7. the transaction is signed, its signer recovered and compared with the wallet, and it is
+//!    `eth_call`-simulated with exactly its own fields;
+//! 8. `signed` (nonce, hash, raw bytes) is journaled and fsynced;
+//! 9. buys only: the kill switch and the deadline are checked once more;
+//! 10. broadcast once through the submission endpoint, and `submitted` (with `public` or
+//!     `private`) is journaled. There is no other endpoint to fall back to.
 //!
-//! Any refusal before step 7 is journaled as `failed` with its reason and sends nothing.
+//! Any refusal before step 8 is journaled as `failed` with its reason and sends nothing. Every
+//! reason has its URLs cut to scheme and host.
 
 use std::fmt;
 
-use bot_core::{OrderIntent, RiskDecision, Side};
+use bot_core::{OrderIntent, RiskDecision, Side, TokenSnapshot};
 use exec::{Clock, KillSwitch};
 use serde_json::{Value, json};
 
@@ -37,8 +42,23 @@ pub struct Order<'a> {
     pub intent: &'a OrderIntent,
     pub decision: &'a RiskDecision,
     pub step: Step,
-    /// Token tax (worst of the measured buy and sell tax, or the configured unknown default).
+    /// The pair's latest token snapshot. A measured tax in it (worst of buy and sell) is used
+    /// instead of `tax_bps`.
+    pub snapshot: Option<&'a TokenSnapshot>,
+    /// Token tax to assume when the snapshot measured none (the configured unknown default).
     pub tax_bps: u32,
+}
+
+impl Order<'_> {
+    /// The measured tax when there is one, so a caller can never quote looser than measured.
+    fn tax_bps(&self) -> u32 {
+        let s = self.snapshot;
+        s.and_then(|s| s.buy_tax_bps)
+            .into_iter()
+            .chain(s.and_then(|s| s.sell_tax_bps))
+            .max()
+            .unwrap_or(self.tax_bps)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,19 +113,26 @@ impl From<Refusal> for SubmitError {
     }
 }
 
-/// Bytecode hashes the router and factory must have, as lowercase hex.
+/// Bytecode hashes the router and factory must have, as lowercase hex. Outside the `test-hooks`
+/// feature only the mainnet pins exist.
 #[derive(Debug, Clone)]
 pub struct Anchors {
-    pub router: String,
-    pub factory: String,
+    router: String,
+    factory: String,
 }
 
 impl Anchors {
-    pub fn mainnet() -> Self {
+    fn mainnet() -> Self {
         Self {
             router: pancake::ROUTER_CODE_HASH.to_owned(),
             factory: pancake::FACTORY_CODE_HASH.to_owned(),
         }
+    }
+
+    /// Other pins, for a test chain that is not BSC.
+    #[cfg(feature = "test-hooks")]
+    pub fn new(router: String, factory: String) -> Self {
+        Self { router, factory }
     }
 }
 
@@ -137,8 +164,30 @@ fn is_already_known(e: &str) -> bool {
         .any(|k| e.contains(k))
 }
 
+/// Error text fit for the journal: URLs cut to scheme and host, at most 300 characters.
 fn short(s: &str) -> String {
-    s.chars().take(300).collect()
+    chain::redact_urls(s).chars().take(300).collect()
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Net BNB that left the wallet through journaled transactions resolved since `since_ms`: buy
+/// spends and gas, less sell proceeds. An open position counts as lost until it is sold.
+fn net_outflow_since(journal: &Journal, since_ms: i64) -> u128 {
+    let n = |v: &Value| v.as_str().and_then(|s| s.parse::<u128>().ok()).unwrap_or(0);
+    let (mut out, mut back) = (0u128, 0u128);
+    for e in journal.entries().filter(|e| e.at_ms >= since_ms) {
+        let Some(fill) = &e.fill else { continue };
+        out = out.saturating_add(n(&fill["gas_wei"]));
+        if fill["success"] != true || e.step.as_deref() != Some("swap") {
+            continue;
+        }
+        match e.intent.as_ref().and_then(|i| i["side"].as_str()) {
+            Some("buy") => out = out.saturating_add(e.plan.as_ref().map_or(0, |p| n(&p["spend"]))),
+            _ => back = back.saturating_add(n(&fill["bnb_out"])),
+        }
+    }
+    out.saturating_sub(back)
 }
 
 impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
@@ -152,7 +201,7 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
         kill: KillSwitch,
         journal: Journal,
     ) -> Result<Self, Refusal> {
-        Self::start_with(
+        Self::start_inner(
             cfg,
             wallet,
             reader,
@@ -166,9 +215,26 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
     }
 
     /// [`Executor::start`] with other bytecode anchors, for tests whose chain is not BSC.
-    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     #[allow(clippy::too_many_arguments)]
     pub async fn start_with(
+        cfg: LiveConfig,
+        wallet: Wallet,
+        reader: R,
+        submitter: S,
+        clock: C,
+        kill: KillSwitch,
+        journal: Journal,
+        anchors: Anchors,
+    ) -> Result<Self, Refusal> {
+        Self::start_inner(
+            cfg, wallet, reader, submitter, clock, kill, journal, anchors,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner(
         cfg: LiveConfig,
         wallet: Wallet,
         reader: R,
@@ -185,7 +251,15 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
                 "the decrypted key is not the wallet address in config/live.toml",
             ));
         }
-        let provider = |e: String| Refusal::new("provider", e);
+        if journal.path().parent() != Some(cfg.journal_path()?.as_path())
+            || kill.dir() != cfg.kill_switch_path()?.as_path()
+        {
+            return Err(Refusal::new(
+                "config",
+                "the journal or kill-switch directory is not the approved one",
+            ));
+        }
+        let provider = |e: String| Refusal::new("provider", short(&e));
         for (name, id) in [
             ("read", chain::chain_id(&reader).await.map_err(provider)?),
             (
@@ -229,6 +303,8 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
         &self.journal
     }
 
+    /// For crash tests: [`Journal::crash_after`].
+    #[cfg(feature = "test-hooks")]
     pub fn journal_mut(&mut self) -> &mut Journal {
         &mut self.journal
     }
@@ -242,8 +318,15 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
         &mut self,
     ) -> Result<Vec<crate::reconcile::Report>, crate::reconcile::ReconcileError> {
         let now = self.clock.now_ms();
-        crate::reconcile::reconcile(&mut self.journal, &self.reader, &self.wallet.address(), now)
-            .await
+        crate::reconcile::reconcile(
+            &mut self.journal,
+            &self.reader,
+            &self.wallet.address(),
+            &self.kill,
+            self.cfg.confirm_blocks,
+            now,
+        )
+        .await
     }
 
     /// Runs the send checklist for one step of `order.intent` and, if it all holds, broadcasts.
@@ -306,13 +389,38 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
                 format!("risk decision is not approved: {:?}", order.decision.reason),
             ));
         }
+        if order.decision.intent != *order.intent {
+            return Err(Refusal::new(
+                "risk",
+                "the risk decision was made for another intent",
+            ));
+        }
+        if order
+            .snapshot
+            .is_some_and(|s| !s.token.eq_ignore_ascii_case(&order.intent.token))
+        {
+            return Err(Refusal::new("tax", "the snapshot is of another token"));
+        }
+        if buy {
+            let day_start = now.saturating_sub(now.rem_euclid(DAY_MS));
+            let lost = net_outflow_since(&self.journal, day_start);
+            if lost.saturating_add(order.intent.max_spend.0) > u128::from(self.cfg.daily_loss_wei) {
+                return Err(Refusal::new(
+                    "daily_loss",
+                    format!(
+                        "today's net outflow {lost} plus this spend exceeds daily_loss_wei {}",
+                        self.cfg.daily_loss_wei
+                    ),
+                ));
+            }
+        }
         preflight::plan(
             &self.cfg,
             &self.reader,
             &self.wallet.address(),
             order.intent,
             order.step,
-            order.tax_bps,
+            order.tax_bps(),
             now,
         )
         .await
@@ -339,8 +447,9 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
         }
     }
 
-    /// The chain's transaction count, accepted only when nothing foreign is pending and the node
-    /// is not behind what the journal already knows was mined.
+    /// The chain's transaction count, accepted only when nothing foreign is pending and it is
+    /// exactly the nonce after the last one the journal knows was mined: a node behind the
+    /// journal, or a nonce used outside it, both refuse.
     async fn next_nonce(&self) -> Result<u64, Refusal> {
         let me = self.wallet.address();
         let provider = |e: String| Refusal::new("provider", e);
@@ -359,14 +468,17 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
                 ),
             ));
         }
-        if self
+        if let Some(expected) = self
             .journal
             .highest_mined_nonce()
-            .is_some_and(|n| latest <= n)
+            .map(|n| n.saturating_add(1))
+            && latest != expected
         {
             return Err(Refusal::new(
                 "nonce",
-                "the node's transaction count is behind the journal",
+                format!(
+                    "the chain's transaction count is {latest}, the journal expects {expected}"
+                ),
             ));
         }
         Ok(latest)
@@ -394,6 +506,10 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
         };
         let signed = tx.sign(&self.wallet).map_err(|_| SubmitError::Signing)?;
         let me = self.wallet.address();
+        if signed.signer != Some(me) {
+            let r = Refusal::new("signing", "the signature does not recover to the wallet");
+            return Err(self.refuse(key, None, r, now).await);
+        }
         let sim = chain::eth_call(
             &self.reader,
             &CallSpec {
@@ -434,7 +550,8 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
             let r = Refusal::new("kill_switch", "the kill switch was set before sending");
             return Err(self.refuse(key, None, r, now).await);
         }
-        if valid_until_ms - now < preflight::MIN_TTL_MS && draft.kind != Kind::Cancel {
+        if valid_until_ms.saturating_sub(now) < preflight::MIN_TTL_MS && draft.kind != Kind::Cancel
+        {
             let r = Refusal::new("expired", "the intent expired before sending");
             return Err(self.refuse(key, None, r, now).await);
         }
@@ -504,7 +621,7 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
         if orig
             .as_ref()
             .and_then(|e| e.valid_until_ms)
-            .is_some_and(|v| now <= v + GRACE_MS)
+            .is_none_or(|v| now <= v.saturating_add(GRACE_MS))
         {
             return Err(
                 Refusal::new("cancel", "the transaction is not past its deadline yet").into(),
@@ -523,7 +640,7 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
             return Err(Refusal::new("cancel", "the nonce is already used; reconcile").into());
         }
         // Nodes demand about a 10% bump to replace; 12.5% plus one wei clears it.
-        let bumped = old_price + old_price / 8 + 1;
+        let bumped = old_price.saturating_add(old_price / 8).saturating_add(1);
         let price = bumped.max(chain::gas_price(&self.reader).await.map_err(provider)?);
         if price > u128::from(self.cfg.max_gas_price_wei) {
             return Err(Refusal::new(
@@ -536,7 +653,7 @@ impl<R: Rpc, S: Rpc, C: Clock> Executor<R, S, C> {
             .into());
         }
         if chain::balance(&self.reader, &me).await.map_err(provider)?
-            < price * u128::from(pancake::CANCEL_GAS)
+            < price.saturating_mul(u128::from(pancake::CANCEL_GAS))
         {
             return Err(Refusal::new("balance", "not enough BNB to pay for the cancel").into());
         }

@@ -4,24 +4,38 @@
 
 mod common;
 
-use bot_core::Side;
-use common::{Bed, Fake, NOW, SELL, SPEND, SendMode, approved, decode};
+use bot_core::{Amount, OrderIntent, RiskDecision, Sellable, Side, TokenSnapshot};
+use common::{Bed, Fake, NOW, SELL, SPEND, SendMode, TestExecutor, approved, decode, hex_hash};
 use live::pancake::{self, Kind};
 use live::{
-    Executor, Journal, LiveConfig, Order, State, Step, Submission, SubmitError, intent_key,
+    Address, Executor, Journal, LiveConfig, Order, State, Step, Submission, SubmitError, Submitted,
+    intent_key,
 };
 
-fn buy_order<'a>(
-    intent: &'a bot_core::OrderIntent,
-    decision: &'a bot_core::RiskDecision,
+fn order<'a>(
+    intent: &'a OrderIntent,
+    decision: &'a RiskDecision,
+    step: Step,
     tax_bps: u32,
 ) -> Order<'a> {
     Order {
         intent,
         decision,
-        step: Step::Swap,
+        step,
+        snapshot: None,
         tax_bps,
     }
+}
+
+/// Submits `step` of `intent` with an approved decision for exactly that intent.
+async fn send(
+    ex: &mut TestExecutor,
+    intent: &OrderIntent,
+    step: Step,
+    tax_bps: u32,
+) -> Result<Submitted, SubmitError> {
+    let d = approved(intent);
+    ex.submit(&order(intent, &d, step, tax_bps)).await
 }
 
 fn refusal(e: SubmitError) -> live::Refusal {
@@ -31,12 +45,37 @@ fn refusal(e: SubmitError) -> live::Refusal {
     }
 }
 
+fn snapshot(token: &Address, buy: Option<u32>, sell: Option<u32>) -> TokenSnapshot {
+    TokenSnapshot {
+        token: token.to_lower_hex(),
+        pair: String::new(),
+        block_number: 1,
+        bytecode_hash: String::new(),
+        name: String::new(),
+        symbol: String::new(),
+        decimals: Some(18),
+        total_supply: None,
+        owner: None,
+        creator: None,
+        reserve_token: Amount(0),
+        reserve_quote: Amount(0),
+        lp_burned_share_bps: None,
+        sellable: Sellable::Yes,
+        buy_tax_bps: buy,
+        sell_tax_bps: sell,
+        method: "sim".into(),
+        event_time_ms: NOW,
+        available_at_ms: NOW,
+        seq: 1,
+    }
+}
+
 async fn try_start(
     bed: &Bed,
     cfg: LiveConfig,
     reader: Fake,
     submitter: Fake,
-) -> Result<common::TestExecutor, live::Refusal> {
+) -> Result<TestExecutor, live::Refusal> {
     Executor::start_with(
         cfg,
         bed.wallet(),
@@ -50,14 +89,17 @@ async fn try_start(
     .await
 }
 
+fn min_out_sent(bed: &Bed, i: usize) -> Vec<u8> {
+    decode(&bed.chain.sends()[i]).data[4..36].to_vec()
+}
+
 #[tokio::test]
 async fn buy_is_signed_by_the_wallet_for_the_router_with_a_derived_minimum() {
     let bed = Bed::new();
     let mut ex = bed.executor().await;
     let intent = bed.intent(Side::Buy, SPEND, 1);
-    let d = approved();
 
-    let sent = ex.submit(&buy_order(&intent, &d, 0)).await.unwrap();
+    let sent = send(&mut ex, &intent, Step::Swap, 0).await.unwrap();
 
     assert_eq!((sent.nonce, sent.mode), (0, Submission::Public));
     let raws = bed.chain.sends();
@@ -97,27 +139,74 @@ async fn token_tax_and_a_stricter_intent_minimum_raise_the_bound() {
     let bed = Bed::new();
     let mut ex = bed.executor().await;
     let mut intent = bed.intent(Side::Buy, SPEND, 1);
-    let d = approved();
-    ex.submit(&buy_order(&intent, &d, 1000)).await.unwrap();
+    send(&mut ex, &intent, Step::Swap, 300).await.unwrap();
     let (rb, rt) = bed.chain.with(|s| (s.reserve_bnb, s.reserve_token));
-    let taxed = pancake::quote(true, SPEND, rb, rt, 1000, 500, 0).unwrap();
-    let tx = decode(&bed.chain.sends()[0]);
-    assert_eq!(&tx.data[4..36], &pancake::word_u(taxed.min_out));
+    let taxed = pancake::quote(true, SPEND, rb, rt, 300, 500, 0).unwrap();
+    assert_eq!(min_out_sent(&bed, 0), pancake::word_u(taxed.min_out));
 
-    // a second intent whose own minimum is stricter than the derived one
-    ex.journal_mut()
-        .append(live::nonce::Record::new(
-            &intent_key(&intent, "swap"),
-            State::Confirmed,
-            NOW,
-        ))
-        .unwrap();
-    bed.chain.with(|s| s.mined_count = 1);
+    // a second intent, once the first is mined, whose own minimum is stricter than the derived one
+    bed.chain
+        .mine(&hex_hash(&bed.chain.sends()[0]), true, vec![]);
+    ex.reconcile().await.unwrap();
     intent.input_cursor.seq = 2;
-    intent.min_receive = bot_core::Amount(taxed.min_out + 1);
-    ex.submit(&buy_order(&intent, &d, 1000)).await.unwrap();
-    let tx = decode(&bed.chain.sends()[1]);
-    assert_eq!(&tx.data[4..36], &pancake::word_u(taxed.min_out + 1));
+    intent.min_receive = Amount(taxed.min_out + 1);
+    send(&mut ex, &intent, Step::Swap, 300).await.unwrap();
+    assert_eq!(min_out_sent(&bed, 1), pancake::word_u(taxed.min_out + 1));
+}
+
+#[tokio::test]
+async fn a_measured_tax_wins_over_a_larger_caller_value() {
+    let bed = Bed::new();
+    let mut ex = bed.executor().await;
+    let intent = bed.intent(Side::Buy, SPEND, 1);
+    let d = approved(&intent);
+    let snap = snapshot(&bed.token(), Some(100), Some(300));
+
+    ex.submit(&Order {
+        snapshot: Some(&snap),
+        ..order(&intent, &d, Step::Swap, 450)
+    })
+    .await
+    .unwrap();
+
+    let (rb, rt) = bed.chain.with(|s| (s.reserve_bnb, s.reserve_token));
+    let measured = pancake::quote(true, SPEND, rb, rt, 300, 500, 0).unwrap();
+    assert_eq!(min_out_sent(&bed, 0), pancake::word_u(measured.min_out));
+}
+
+#[tokio::test]
+async fn a_tax_above_the_cap_or_a_snapshot_of_another_token_is_refused() {
+    let bed = Bed::new();
+    let mut ex = bed.executor().await;
+
+    let i1 = bed.intent(Side::Buy, SPEND, 1);
+    assert_eq!(
+        refusal(send(&mut ex, &i1, Step::Swap, 501).await.unwrap_err()).code,
+        "tax"
+    );
+    let i2 = bed.intent(Side::Buy, SPEND, 2);
+    let d2 = approved(&i2);
+    let high = snapshot(&bed.token(), Some(0), Some(600));
+    let r = ex
+        .submit(&Order {
+            snapshot: Some(&high),
+            ..order(&i2, &d2, Step::Swap, 0)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(r).code, "tax");
+    let i3 = bed.intent(Side::Buy, SPEND, 3);
+    let d3 = approved(&i3);
+    let other = snapshot(&Address::from_bytes([1; 20]), Some(0), Some(0));
+    let r = ex
+        .submit(&Order {
+            snapshot: Some(&other),
+            ..order(&i3, &d3, Step::Swap, 0)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(r).code, "tax");
+    assert!(bed.chain.sends().is_empty());
 }
 
 #[tokio::test]
@@ -132,7 +221,7 @@ async fn disabled_unapproved_and_mismatched_configs_refuse_to_start() {
     assert!(r.to_string().contains("disabled"));
 
     let mut stale = bed.config();
-    stale.gate_token = "00".into();
+    stale.gate_signature = "00".into();
     assert_eq!(
         try_start(&bed, stale, bed.chain.clone(), bed.chain.clone())
             .await
@@ -142,15 +231,38 @@ async fn disabled_unapproved_and_mismatched_configs_refuse_to_start() {
         "disabled"
     );
 
-    // the configured address is funded, but the key that unlocked is another one
-    let other =
-        bed.config_with(|c| c.wallet_address = "0x1111111111111111111111111111111111111111".into());
+    // a cap raised after the approval
+    let mut raised = bed.config();
+    raised.max_spend_per_trade_wei += 1;
     assert_eq!(
-        try_start(&bed, other, bed.chain.clone(), bed.chain.clone())
+        try_start(&bed, raised, bed.chain.clone(), bed.chain.clone())
             .await
             .err()
             .unwrap()
             .code,
+        "disabled"
+    );
+
+    // an approved config whose journal is elsewhere than the journal handed in
+    let moved = bed.config_with(|c| c.journal_dir = "/tmp/not-this-journal".into());
+    assert_eq!(
+        try_start(&bed, moved, bed.chain.clone(), bed.chain.clone())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "config"
+    );
+
+    // the configured address is funded, but the key that unlocked is another one: it cannot even
+    // approve such a config
+    let text = common::CONFIG
+        .replace("WALLET", "0x1111111111111111111111111111111111111111")
+        .replace("JOURNAL", "/tmp/j")
+        .replace("KILL", "/tmp/k");
+    let other = LiveConfig::from_toml(&text).unwrap();
+    assert_eq!(
+        live::approve(&other, &bed.wallet()).unwrap_err().code,
         "wallet"
     );
 }
@@ -253,10 +365,7 @@ async fn every_failed_check_sends_nothing_and_journals_its_reason() {
         (
             "pair is not the factory's",
             SPEND,
-            Box::new(|b| {
-                b.chain
-                    .with(|s| s.pair = live::Address::from_bytes([9; 20]))
-            }),
+            Box::new(|b| b.chain.with(|s| s.pair = Address::from_bytes([9; 20]))),
             "reserves",
         ),
     ];
@@ -265,12 +374,11 @@ async fn every_failed_check_sends_nothing_and_journals_its_reason() {
         let mut ex = bed.executor().await;
         let mut intent = bed.intent(Side::Buy, spend, 1);
         if name == "pair is not the factory's" {
-            intent.pair = live::Address::from_bytes([0xcc; 20]).to_lower_hex();
+            intent.pair = Address::from_bytes([0xcc; 20]).to_lower_hex();
         }
         tweak(&bed);
-        let d = approved();
 
-        let r = refusal(ex.submit(&buy_order(&intent, &d, 0)).await.unwrap_err());
+        let r = refusal(send(&mut ex, &intent, Step::Swap, 0).await.unwrap_err());
 
         assert_eq!(r.code, code, "{name}: {r}");
         assert!(bed.chain.sends().is_empty(), "{name} sent a transaction");
@@ -285,23 +393,44 @@ async fn every_failed_check_sends_nothing_and_journals_its_reason() {
 }
 
 #[tokio::test]
-async fn expired_unapproved_and_duplicate_intents_are_refused() {
+async fn a_swap_gas_price_leaves_room_under_the_cap_for_its_cancel() {
+    let bed = Bed::new();
+    let cap = bed.config().swap_gas_price_cap();
+    bed.chain.with(|s| s.gas_price = cap + 1);
+    let mut ex = bed.executor().await;
+    let r = refusal(
+        send(&mut ex, &bed.intent(Side::Buy, SPEND, 1), Step::Swap, 0)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(r.code, "gas");
+
+    // at the swap cap it is sent, and the cancel's bump still fits max_gas_price_wei
+    bed.chain.with(|s| s.gas_price = cap);
+    let intent = bed.intent(Side::Buy, SPEND, 2);
+    send(&mut ex, &intent, Step::Swap, 0).await.unwrap();
+    bed.clock.advance(60_000 + live::reconcile::GRACE_MS + 1);
+    let cancel = ex.cancel(&intent_key(&intent, "swap")).await.unwrap();
+    assert_eq!(cancel.nonce, 0);
+}
+
+#[tokio::test]
+async fn expired_unapproved_misbound_and_duplicate_intents_are_refused() {
     let bed = Bed::new();
     let mut ex = bed.executor().await;
     let mut intent = bed.intent(Side::Buy, SPEND, 1);
     intent.expiry_ms = NOW + 1_000;
-    let d = approved();
     assert_eq!(
-        refusal(ex.submit(&buy_order(&intent, &d, 0)).await.unwrap_err()).code,
+        refusal(send(&mut ex, &intent, Step::Swap, 0).await.unwrap_err()).code,
         "expired"
     );
 
     let intent = bed.intent(Side::Buy, SPEND, 2);
-    let mut denied = approved();
+    let mut denied = approved(&intent);
     denied.approved = false;
     assert_eq!(
         refusal(
-            ex.submit(&buy_order(&intent, &denied, 0))
+            ex.submit(&order(&intent, &denied, Step::Swap, 0))
                 .await
                 .unwrap_err()
         )
@@ -309,21 +438,86 @@ async fn expired_unapproved_and_duplicate_intents_are_refused() {
         "risk"
     );
 
+    // an approved decision for one intent cannot carry another, even a smaller one
+    let reviewed = bed.intent(Side::Buy, SPEND / 2, 5);
+    let decision = approved(&reviewed);
+    let other = bed.intent(Side::Buy, SPEND, 5);
+    assert_eq!(
+        refusal(
+            ex.submit(&order(&other, &decision, Step::Swap, 0))
+                .await
+                .unwrap_err()
+        )
+        .code,
+        "risk"
+    );
+    assert!(bed.chain.sends().is_empty());
+
     let intent = bed.intent(Side::Buy, SPEND, 3);
-    ex.submit(&buy_order(&intent, &d, 0)).await.unwrap();
+    send(&mut ex, &intent, Step::Swap, 0).await.unwrap();
     // the same decision delivered again is a duplicate, not a second send
     assert_eq!(
-        refusal(ex.submit(&buy_order(&intent, &d, 0)).await.unwrap_err()).code,
+        refusal(send(&mut ex, &intent, Step::Swap, 0).await.unwrap_err()).code,
         "duplicate"
     );
     assert_eq!(bed.chain.sends().len(), 1);
     // and while it is unresolved nothing else is signed
     let next = bed.intent(Side::Buy, SPEND, 4);
     assert_eq!(
-        refusal(ex.submit(&buy_order(&next, &d, 0)).await.unwrap_err()).code,
+        refusal(send(&mut ex, &next, Step::Swap, 0).await.unwrap_err()).code,
         "busy"
     );
     assert_eq!(bed.chain.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn an_intent_living_too_long_or_with_an_absurd_expiry_is_refused_without_panic() {
+    let bed = Bed::new();
+    let mut ex = bed.executor().await;
+    for (seq, expiry, code) in [
+        (1, NOW + 60_001, "ttl"),
+        (2, i64::MAX, "ttl"),
+        (3, i64::MIN, "expired"),
+    ] {
+        let mut intent = bed.intent(Side::Buy, SPEND, seq);
+        intent.expiry_ms = expiry;
+        assert_eq!(
+            refusal(send(&mut ex, &intent, Step::Swap, 0).await.unwrap_err()).code,
+            code,
+            "expiry {expiry}"
+        );
+    }
+    assert!(bed.chain.sends().is_empty());
+}
+
+#[tokio::test]
+async fn buys_stop_once_the_days_net_outflow_would_pass_the_daily_loss_cap() {
+    let bed = Bed::new();
+    let cfg = bed.config_with(|c| c.daily_loss_wei = u64::try_from(SPEND * 3 / 2).unwrap());
+    let mut ex = bed.executor_with(cfg, bed.chain.clone(), None).await;
+    send(&mut ex, &bed.intent(Side::Buy, SPEND, 1), Step::Swap, 0)
+        .await
+        .unwrap();
+    bed.chain
+        .mine(&hex_hash(&bed.chain.sends()[0]), true, vec![]);
+    ex.reconcile().await.unwrap();
+
+    let r = refusal(
+        send(&mut ex, &bed.intent(Side::Buy, SPEND, 2), Step::Swap, 0)
+            .await
+            .unwrap_err(),
+    );
+
+    assert_eq!(r.code, "daily_loss");
+    assert_eq!(bed.chain.sends().len(), 1);
+    // sells are never stopped by the loss cap
+    bed.chain.with(|s| {
+        s.token_balance = SELL;
+        s.allowance = SELL;
+    });
+    send(&mut ex, &bed.intent(Side::Sell, SELL, 3), Step::Swap, 0)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -331,11 +525,10 @@ async fn kill_switch_stops_buys_but_not_sells() {
     let bed = Bed::new();
     let mut ex = bed.executor().await;
     bed.kill().set(NOW, "test").unwrap();
-    let d = approved();
 
     let buy = bed.intent(Side::Buy, SPEND, 1);
     assert_eq!(
-        refusal(ex.submit(&buy_order(&buy, &d, 0)).await.unwrap_err()).code,
+        refusal(send(&mut ex, &buy, Step::Swap, 0).await.unwrap_err()).code,
         "kill_switch"
     );
     assert!(bed.chain.sends().is_empty());
@@ -344,8 +537,9 @@ async fn kill_switch_stops_buys_but_not_sells() {
         s.token_balance = SELL;
         s.allowance = SELL;
     });
-    let sell = bed.intent(Side::Sell, SELL, 2);
-    ex.submit(&buy_order(&sell, &d, 0)).await.unwrap();
+    send(&mut ex, &bed.intent(Side::Sell, SELL, 2), Step::Swap, 0)
+        .await
+        .unwrap();
     assert_eq!(bed.chain.sends().len(), 1);
 }
 
@@ -354,30 +548,17 @@ async fn approval_is_for_the_exact_sell_amount_and_the_swap_needs_it() {
     let bed = Bed::new();
     let mut ex = bed.executor().await;
     bed.chain.with(|s| s.token_balance = SELL);
-    let sell = bed.intent(Side::Sell, SELL, 1);
-    let d = approved();
 
     // no allowance yet: the swap is refused
-    let swap = Order {
-        intent: &sell,
-        decision: &d,
-        step: Step::Swap,
-        tax_bps: 0,
-    };
+    let sell = bed.intent(Side::Sell, SELL, 1);
     assert_eq!(
-        refusal(ex.submit(&swap).await.unwrap_err()).code,
+        refusal(send(&mut ex, &sell, Step::Swap, 0).await.unwrap_err()).code,
         "allowance"
     );
     assert!(bed.chain.sends().is_empty());
 
     let sell = bed.intent(Side::Sell, SELL, 2);
-    let approve = Order {
-        intent: &sell,
-        decision: &d,
-        step: Step::Approve,
-        tax_bps: 0,
-    };
-    ex.submit(&approve).await.unwrap();
+    send(&mut ex, &sell, Step::Approve, 0).await.unwrap();
     let tx = decode(&bed.chain.sends()[0]);
     assert_eq!((tx.to, tx.value), (bed.token(), 0));
     assert_eq!(&tx.data[..4], &pancake::SEL_APPROVE);
@@ -397,9 +578,9 @@ async fn sell_pays_the_wallet_and_a_buy_cannot_ask_for_an_approval() {
         s.token_balance = SELL;
         s.allowance = SELL;
     });
-    let d = approved();
-    let sell = bed.intent(Side::Sell, SELL, 1);
-    ex.submit(&buy_order(&sell, &d, 0)).await.unwrap();
+    send(&mut ex, &bed.intent(Side::Sell, SELL, 1), Step::Swap, 0)
+        .await
+        .unwrap();
     let tx = decode(&bed.chain.sends()[0]);
     assert_eq!(
         (tx.sender, tx.to, tx.value),
@@ -423,14 +604,8 @@ async fn sell_pays_the_wallet_and_a_buy_cannot_ask_for_an_approval() {
     let bed = Bed::new();
     let mut ex = bed.executor().await;
     let buy = bed.intent(Side::Buy, SPEND, 1);
-    let approve = Order {
-        intent: &buy,
-        decision: &d,
-        step: Step::Approve,
-        tax_bps: 0,
-    };
     assert_eq!(
-        refusal(ex.submit(&approve).await.unwrap_err()).code,
+        refusal(send(&mut ex, &buy, Step::Approve, 0).await.unwrap_err()).code,
         "intent"
     );
 }
@@ -440,10 +615,9 @@ async fn selling_more_than_the_wallet_holds_is_refused() {
     let bed = Bed::new();
     let mut ex = bed.executor().await;
     bed.chain.with(|s| s.token_balance = SELL - 1);
-    let d = approved();
     let sell = bed.intent(Side::Sell, SELL, 1);
     assert_eq!(
-        refusal(ex.submit(&buy_order(&sell, &d, 0)).await.unwrap_err()).code,
+        refusal(send(&mut ex, &sell, Step::Swap, 0).await.unwrap_err()).code,
         "balance"
     );
 }
@@ -456,9 +630,8 @@ async fn a_failed_private_submission_never_falls_back_to_the_public_endpoint() {
     let cfg = bed.config_with(|c| c.submission = Submission::Private);
     let mut ex = bed.executor_with(cfg, private.clone(), None).await;
     let intent = bed.intent(Side::Buy, SPEND, 1);
-    let d = approved();
 
-    let err = ex.submit(&buy_order(&intent, &d, 0)).await.unwrap_err();
+    let err = send(&mut ex, &intent, Step::Swap, 0).await.unwrap_err();
 
     assert!(matches!(err, SubmitError::Uncertain { .. }), "{err}");
     assert_eq!(private.sends().len(), 1);
@@ -482,10 +655,48 @@ async fn a_private_submission_is_recorded_as_private() {
     let cfg = bed.config_with(|c| c.submission = Submission::Private);
     let mut ex = bed.executor_with(cfg, private.clone(), None).await;
     let intent = bed.intent(Side::Buy, SPEND, 1);
-    let d = approved();
-    ex.submit(&buy_order(&intent, &d, 0)).await.unwrap();
+    send(&mut ex, &intent, Step::Swap, 0).await.unwrap();
     let e = ex.journal().get(&intent_key(&intent, "swap")).unwrap();
     assert_eq!(e.mode.as_deref(), Some("private"));
     assert!(bed.chain.sends().is_empty());
     assert_eq!(private.sends().len(), 1);
+}
+
+#[tokio::test]
+async fn endpoint_urls_with_keys_never_reach_the_journal_or_the_error() {
+    let bed = Bed::new();
+    let leak = "error sending request for url (https://rpc.example/v1/FAKEKEY123?token=FAKEKEY456)";
+    bed.chain
+        .with(|s| s.send_mode = SendMode::Reject(leak.into()));
+    let mut ex = bed.executor().await;
+    let intent = bed.intent(Side::Buy, SPEND, 1);
+
+    let err = send(&mut ex, &intent, Step::Swap, 0).await.unwrap_err();
+
+    let reason = ex
+        .journal()
+        .get(&intent_key(&intent, "swap"))
+        .unwrap()
+        .reason
+        .clone()
+        .unwrap();
+    for text in [reason, err.to_string()] {
+        assert!(!text.contains("FAKEKEY"), "{text}");
+        assert!(text.contains("https://rpc.example"), "{text}");
+    }
+    // a refusal built from a provider error is redacted too
+    let bed2 = Bed::new();
+    bed2.chain.with(|s| s.sim_error = Some(leak.into()));
+    let mut ex2 = bed2.executor().await;
+    let i2 = bed2.intent(Side::Buy, SPEND, 1);
+    let r = refusal(send(&mut ex2, &i2, Step::Swap, 0).await.unwrap_err());
+    assert!(!r.to_string().contains("FAKEKEY"), "{r}");
+    let reason = ex2
+        .journal()
+        .get(&intent_key(&i2, "swap"))
+        .unwrap()
+        .reason
+        .clone()
+        .unwrap();
+    assert!(!reason.contains("FAKEKEY"), "{reason}");
 }

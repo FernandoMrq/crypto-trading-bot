@@ -4,7 +4,8 @@
 //! - [`keystore`]: the encrypted bot wallet.
 //! - [`tx`], [`pancake`]: EIP-155 signing and the PancakeSwap V2 allowlisted calls.
 //! - [`preflight`]: `config/live.toml` and every pre-signing check.
-//! - [`executor`]: the one broadcast path, behind the live configuration and the gate token.
+//! - [`executor`]: the one broadcast path, behind the live configuration and the operator's
+//!   `gate_signature` over it ([`approve`]).
 //! - [`nonce`], [`reconcile`]: the crash-safe journal and its recovery.
 //! - [`chain`]: the JSON-RPC port the above talk through.
 
@@ -24,5 +25,5 @@ pub use keystore::{
     default_keystore_dir, keystore_path, stored_address, unlock,
 };
 pub use nonce::{Journal, JournalError, State, intent_key};
-pub use preflight::{LiveConfig, Refusal, Step, Submission};
+pub use preflight::{LiveConfig, Refusal, Step, Submission, approve};
 pub use reconcile::{Outcome, Report, positions, reconcile};

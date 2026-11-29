@@ -26,10 +26,17 @@ sha3 = "0.12.0"
 toml = "1.2.3"
 zeroize = "1.9.2"
 
+[features]
+# Executor::start_with (other bytecode pins), Journal::crash_after and Executor::journal_mut, for
+# this crate's own tests only: enabled through the dev-dependency on itself below, never by
+# `cryptobot` (a test in crates/bot checks the live build).
+test-hooks = []
+
 [lints]
 workspace = true
 
 [dev-dependencies]
+bot-live = { path = ".", features = ["test-hooks"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt"] }

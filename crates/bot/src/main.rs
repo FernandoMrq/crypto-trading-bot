@@ -73,7 +73,7 @@ enum Command {
         #[command(subcommand)]
         action: wallet::WalletAction,
     },
-    /// Live trading support: configuration and journal status, reconciliation (never sends)
+    /// Live trading support: status, reconciliation, operator approval, cancel of a stuck send
     #[cfg(feature = "live")]
     Live {
         #[command(subcommand)]
@@ -415,6 +415,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Live { action } => match action {
             live_cmd::LiveAction::Status(args) => live_cmd::status(&args)?,
             live_cmd::LiveAction::Reconcile(args) => live_cmd::reconcile(args).await?,
+            live_cmd::LiveAction::Approve(args) => live_cmd::approve(&args)?,
+            live_cmd::LiveAction::Cancel(args) => live_cmd::cancel(args).await?,
         },
     }
     Ok(())

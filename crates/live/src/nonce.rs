@@ -37,6 +37,9 @@ pub enum JournalError {
     Locked(PathBuf),
     /// Test-only: the process "died" at this step.
     Crashed,
+    /// An earlier append failed, so the file may hold a record memory does not: only a restart
+    /// (which replays the file) may write again. Also returned by a read-only journal.
+    Poisoned,
 }
 
 impl fmt::Display for JournalError {
@@ -48,6 +51,10 @@ impl fmt::Display for JournalError {
             }
             Self::Locked(p) => write!(f, "{} is held by another process", p.display()),
             Self::Crashed => write!(f, "simulated crash"),
+            Self::Poisoned => write!(
+                f,
+                "the journal refuses writes (an append failed, or it is open read-only); restart"
+            ),
         }
     }
 }
@@ -117,7 +124,7 @@ pub struct Record {
 }
 
 impl Record {
-    pub fn new(key: &str, state: State, at_ms: i64) -> Self {
+    pub(crate) fn new(key: &str, state: State, at_ms: i64) -> Self {
         Self {
             at_ms,
             key: key.to_owned(),
@@ -152,13 +159,52 @@ impl Record {
 
 pub struct Journal {
     path: PathBuf,
-    file: File,
-    _lock: File,
+    /// `None` for a read-only view.
+    file: Option<File>,
+    _lock: Option<File>,
     entries: BTreeMap<String, Record>,
     budget: Option<usize>,
+    poisoned: bool,
+}
+
+/// Replays journal text: the merged entries and the byte length of the durable prefix. Only an
+/// unterminated last line is a torn write; a complete line that does not parse is damage.
+fn replay(text: &str) -> Result<(BTreeMap<String, Record>, usize), JournalError> {
+    let mut entries: BTreeMap<String, Record> = BTreeMap::new();
+    let mut good = 0usize;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let Some(complete) = line.strip_suffix('\n') else {
+            break; // torn tail: only the last piece can lack its newline
+        };
+        let rec =
+            serde_json::from_str::<Record>(complete).map_err(|_| JournalError::Corrupt(i + 1))?;
+        entries.entry(rec.key.clone()).or_default().merge(&rec);
+        good += line.len();
+    }
+    Ok((entries, good))
 }
 
 impl Journal {
+    /// The journal as it is on disk, for display: no lock, no directory or file creation, no
+    /// truncation of a torn tail, and every write refused.
+    pub fn open_read_only(dir: &Path) -> Result<Self, JournalError> {
+        let path = dir.join(JOURNAL);
+        let text = match fs::read(&path) {
+            Ok(b) => String::from_utf8(b).map_err(|_| JournalError::Corrupt(0))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let (entries, _) = replay(&text)?;
+        Ok(Self {
+            path,
+            file: None,
+            _lock: None,
+            entries,
+            budget: None,
+            poisoned: true,
+        })
+    }
+
     /// Creates `dir` (0700) if needed, takes the single-writer lock and replays the journal. A torn
     /// last line (a crash mid-write) was never durable and is cut off; damage anywhere else refuses.
     pub fn open(dir: &Path) -> Result<Self, JournalError> {
@@ -184,22 +230,7 @@ impl Journal {
         let mut text = String::new();
         file.read_to_string(&mut text)
             .map_err(|_| JournalError::Corrupt(0))?;
-        let mut entries: BTreeMap<String, Record> = BTreeMap::new();
-        let mut good = 0usize;
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        for (i, line) in lines.iter().enumerate() {
-            let parsed = line
-                .strip_suffix('\n')
-                .and_then(|l| serde_json::from_str::<Record>(l).ok());
-            match parsed {
-                Some(rec) => {
-                    entries.entry(rec.key.clone()).or_default().merge(&rec);
-                    good += line.len();
-                }
-                None if i + 1 == lines.len() => break,
-                None => return Err(JournalError::Corrupt(i + 1)),
-            }
-        }
+        let (entries, good) = replay(&text)?;
         if good < text.len() {
             OpenOptions::new()
                 .write(true)
@@ -209,10 +240,11 @@ impl Journal {
         File::open(dir)?.sync_all()?;
         Ok(Self {
             path,
-            file,
-            _lock: lock,
+            file: Some(file),
+            _lock: Some(lock),
             entries,
             budget: None,
+            poisoned: false,
         })
     }
 
@@ -222,12 +254,15 @@ impl Journal {
 
     /// Test hook: after `steps` more appends and pre-send checkpoints, every further one fails as
     /// if the process had died there. The journal on disk is whatever was written before.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn crash_after(&mut self, steps: usize) {
         self.budget = Some(steps);
     }
 
     fn spend_budget(&mut self) -> Result<(), JournalError> {
+        if self.poisoned {
+            return Err(JournalError::Poisoned);
+        }
         match self.budget {
             Some(0) => Err(JournalError::Crashed),
             Some(n) => {
@@ -239,17 +274,27 @@ impl Journal {
     }
 
     /// Marks the moment between "signed" and "sent" so a crash can be placed exactly there.
-    pub fn checkpoint(&mut self) -> Result<(), JournalError> {
+    pub(crate) fn checkpoint(&mut self) -> Result<(), JournalError> {
         self.spend_budget()
     }
 
     /// Durable on return: written in one `write` and `fsync`ed before the in-memory state changes.
-    pub fn append(&mut self, rec: Record) -> Result<(), JournalError> {
+    /// A failed write or sync poisons the journal: the line may be on disk while memory does not
+    /// have it, so nothing more is written until a restart replays the file.
+    pub(crate) fn append(&mut self, rec: Record) -> Result<(), JournalError> {
         self.spend_budget()?;
         let mut line = serde_json::to_string(&rec).map_err(|e| JournalError::Io(e.into()))?;
         line.push('\n');
-        self.file.write_all(line.as_bytes())?;
-        self.file.sync_data()?;
+        let Some(file) = self.file.as_mut() else {
+            return Err(JournalError::Poisoned);
+        };
+        if let Err(e) = file
+            .write_all(line.as_bytes())
+            .and_then(|()| file.sync_data())
+        {
+            self.poisoned = true;
+            return Err(e.into());
+        }
         self.entries.entry(rec.key.clone()).or_default().merge(&rec);
         Ok(())
     }
@@ -366,6 +411,80 @@ mod tests {
         let text = fs::read_to_string(dir.join(JOURNAL)).unwrap();
         fs::write(dir.join(JOURNAL), format!("garbage\n{text}")).unwrap();
         assert!(matches!(Journal::open(&dir), Err(JournalError::Corrupt(1))));
+    }
+
+    #[test]
+    fn a_complete_last_line_that_does_not_parse_is_corrupt_not_torn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("j");
+        {
+            let mut j = Journal::open(&dir).unwrap();
+            j.append(rec("a", State::Signed)).unwrap();
+        }
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL))
+            .unwrap();
+        f.write_all(b"{\"at_ms\":2,\"key\":\"a\",\"state\":\"confirm\"}\n")
+            .unwrap();
+        drop(f);
+        let before = fs::read(dir.join(JOURNAL)).unwrap();
+
+        assert!(matches!(Journal::open(&dir), Err(JournalError::Corrupt(2))));
+
+        assert_eq!(
+            fs::read(dir.join(JOURNAL)).unwrap(),
+            before,
+            "damage is never cut off"
+        );
+    }
+
+    #[test]
+    fn a_failed_append_poisons_the_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut j = Journal::open(&tmp.path().join("j")).unwrap();
+        let real = j.file.take();
+        j.file = Some(OpenOptions::new().append(true).open("/dev/full").unwrap());
+
+        assert!(matches!(
+            j.append(rec("a", State::Prepared)),
+            Err(JournalError::Io(_))
+        ));
+        j.file = real;
+
+        assert!(matches!(
+            j.append(rec("b", State::Prepared)),
+            Err(JournalError::Poisoned)
+        ));
+        assert!(matches!(j.checkpoint(), Err(JournalError::Poisoned)));
+        assert!(j.get("a").is_none() && j.get("b").is_none());
+    }
+
+    #[test]
+    fn a_read_only_view_takes_no_lock_and_cuts_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("j");
+        let mut writer = Journal::open(&dir).unwrap();
+        writer.append(rec("a", State::Signed)).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL))
+            .unwrap();
+        f.write_all(b"{\"at_ms\":2,\"ke").unwrap();
+        drop(f);
+        let before = fs::read(dir.join(JOURNAL)).unwrap();
+
+        let mut view = Journal::open_read_only(&dir).unwrap();
+
+        assert_eq!(view.get("a").unwrap().state, State::Signed);
+        assert_eq!(fs::read(dir.join(JOURNAL)).unwrap(), before);
+        assert!(matches!(
+            view.append(rec("b", State::Prepared)),
+            Err(JournalError::Poisoned)
+        ));
+        let missing = tmp.path().join("none");
+        assert!(Journal::open_read_only(&missing).unwrap().entries().count() == 0);
+        assert!(!missing.exists());
     }
 
     #[test]

@@ -345,7 +345,7 @@ impl<H: HttpPost> RpcPool<H> {
         for ep in &self.eps {
             match self.rpc(ep, method, &params).await {
                 Ok(v) => return Ok(v),
-                Err(e) => notes.push(format!("{}: {}", ep.url, e.message())),
+                Err(e) => notes.push(format!("{}: {}", redact_url(&ep.url), e.message())),
             }
         }
         Err(format!("all endpoints failed: {}", notes.join("; ")))
@@ -735,5 +735,49 @@ impl<H: HttpPost> RpcPool<H> {
         row.max_range = max_range;
         row.depth_blocks = depth;
         (row, Some((max_range, depth)))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::http::HttpResponse;
+
+    struct Failing;
+
+    impl HttpPost for Failing {
+        async fn post_json(&self, _url: &str, _body: &[u8]) -> crate::Result<HttpResponse> {
+            Ok(HttpResponse {
+                status: 200,
+                body: br#"{"jsonrpc":"2.0","id":1,"error":{"message":"execution reverted"}}"#
+                    .to_vec(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn call_errors_name_endpoints_without_their_path_or_query() {
+        let eps = [
+            EndpointConfig {
+                url: "https://rpc.example/v1/FAKEKEY123".into(),
+                role: Role::State,
+                min_interval_ms: 0,
+            },
+            EndpointConfig {
+                url: "https://user:FAKEPW@rpc2.example/?key=FAKEKEY456".into(),
+                role: Role::State,
+                min_interval_ms: 0,
+            },
+        ];
+        let pool = RpcPool::new(Failing, &eps, "0x00", 1);
+
+        let err = pool.call("eth_chainId", json!([])).await.unwrap_err();
+
+        assert!(!err.contains("FAKE"), "{err}");
+        assert!(
+            err.contains("https://rpc.example") && err.contains("https://rpc2.example"),
+            "{err}"
+        );
     }
 }

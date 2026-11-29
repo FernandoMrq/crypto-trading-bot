@@ -18,7 +18,7 @@ pub enum WalletAction {
     /// Print the keystore's address without decrypting it
     Address(DirArgs),
     /// Decrypt the keystore, verify the derived address matches the stored one and print it
-    Check(CheckArgs),
+    Check(UnlockArgs),
 }
 
 #[derive(Args)]
@@ -33,16 +33,6 @@ pub struct NewArgs {
     #[command(flatten)]
     dir: DirArgs,
     /// File holding the new password (mode 0600); default $CRYPTOBOT_KEYSTORE_PASSWORD_FILE, else
-    /// a hidden prompt
-    #[arg(long)]
-    password_file: Option<PathBuf>,
-}
-
-#[derive(Args)]
-pub struct CheckArgs {
-    #[command(flatten)]
-    dir: DirArgs,
-    /// File holding the password (mode 0600); default $CRYPTOBOT_KEYSTORE_PASSWORD_FILE, else
     /// a hidden prompt
     #[arg(long)]
     password_file: Option<PathBuf>,
@@ -63,6 +53,26 @@ fn password_file(arg: &Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
+/// Keystore location and password source of a command that needs the decrypted wallet.
+#[derive(Args)]
+pub struct UnlockArgs {
+    #[command(flatten)]
+    dir: DirArgs,
+    /// File holding the password (mode 0600); default $CRYPTOBOT_KEYSTORE_PASSWORD_FILE, else
+    /// a hidden prompt
+    #[arg(long)]
+    password_file: Option<PathBuf>,
+}
+
+/// Decrypts the bot wallet (`live approve`, `live cancel`).
+pub fn unlock(args: &UnlockArgs) -> Result<live::Wallet, Box<dyn Error>> {
+    let password = match password_file(&args.password_file) {
+        Some(f) => Password::from_file(&f)?,
+        None => Password::prompt("Keystore password: ")?,
+    };
+    Ok(live::unlock(&keystore_dir(&args.dir)?, &password)?)
+}
+
 pub fn run(action: WalletAction) -> Result<(), Box<dyn Error>> {
     match action {
         WalletAction::New(a) => {
@@ -73,16 +83,7 @@ pub fn run(action: WalletAction) -> Result<(), Box<dyn Error>> {
             println!("{}", live::create(&keystore_dir(&a.dir)?, &password)?);
         }
         WalletAction::Address(a) => println!("{}", live::stored_address(&keystore_dir(&a)?)?),
-        WalletAction::Check(a) => {
-            let password = match password_file(&a.password_file) {
-                Some(f) => Password::from_file(&f)?,
-                None => Password::prompt("Keystore password: ")?,
-            };
-            println!(
-                "{}",
-                live::unlock(&keystore_dir(&a.dir)?, &password)?.address()
-            );
-        }
+        WalletAction::Check(a) => println!("{}", unlock(&a)?.address()),
     }
     Ok(())
 }

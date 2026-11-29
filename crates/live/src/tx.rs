@@ -4,7 +4,7 @@
 
 use sha3::{Digest, Keccak256};
 
-use crate::keystore::{Address, Wallet, WalletError};
+use crate::keystore::{Address, Wallet, WalletError, recover};
 
 pub fn keccak(data: &[u8]) -> [u8; 32] {
     Keccak256::digest(data).into()
@@ -56,11 +56,13 @@ pub struct LegacyTx {
     pub chain_id: u64,
 }
 
-/// A signed transaction: the bytes `eth_sendRawTransaction` takes and their keccak hash.
+/// A signed transaction: the bytes `eth_sendRawTransaction` takes, their keccak hash, and the
+/// address the signature recovers to (which the executor compares with the wallet before use).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedTx {
     pub raw: Vec<u8>,
     pub hash: [u8; 32],
+    pub signer: Option<Address>,
 }
 
 impl LegacyTx {
@@ -83,8 +85,9 @@ impl LegacyTx {
         keccak(&rlp_list(items))
     }
 
-    pub fn sign(&self, wallet: &Wallet) -> Result<SignedTx, WalletError> {
-        let (rs, odd) = wallet.sign_digest(&self.signing_digest())?;
+    pub(crate) fn sign(&self, wallet: &Wallet) -> Result<SignedTx, WalletError> {
+        let digest = self.signing_digest();
+        let (rs, odd) = wallet.sign_digest(&digest)?;
         let v = u128::from(self.chain_id) * 2 + 35 + u128::from(odd);
         let mut items = Vec::new();
         self.fields(&mut items);
@@ -97,6 +100,7 @@ impl LegacyTx {
         Ok(SignedTx {
             hash: keccak(&raw),
             raw,
+            signer: recover(&digest, &rs, odd),
         })
     }
 }
@@ -151,6 +155,18 @@ mod tests {
             "f86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a76400008025a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"
         );
         assert_eq!(keccak(&signed.raw), signed.hash);
+        assert_eq!(signed.signer, Some(wallet.address()));
+    }
+
+    #[test]
+    fn recovery_names_the_signer_and_nobody_else() {
+        let wallet = Wallet::from_test_key([0x46; 32]);
+        let digest = keccak(b"anything");
+        let (mut rs, odd) = wallet.sign_digest(&digest).unwrap();
+        assert_eq!(recover(&digest, &rs, odd), Some(wallet.address()));
+        assert_ne!(recover(&digest, &rs, !odd), Some(wallet.address()));
+        rs[5] ^= 1;
+        assert_ne!(recover(&digest, &rs, odd), Some(wallet.address()));
     }
 
     #[test]
