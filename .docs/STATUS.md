@@ -1,7 +1,7 @@
 ---
 state: em andamento
-next_step: "Slice feature-pipeline of .docs/plans/2026-11-28-signal-model-and-laya-advisor.plan.md (plan 3)"
-blocker: ""
+next_step: "Plan 4 live-gate after the executor audit; plan 3 laya-evaluation and holdout-verdict once data exists"
+blocker: "Plan 3 waits for data: >= 5,000 win/loss/unsellable items with token snapshots (about one week of collection), then a real holdout period in config/holdout.toml"
 updated: 2026-11-29
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
 owner_repo: ""

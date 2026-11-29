@@ -30,6 +30,7 @@ todos:
     executor: general-purpose
     model: sonnet
     effort: medium
+    commit: "8298d48 feat(model): add calibrated signal model with rust inference"
   - id: laya-evaluation
     content: "Measure zero-shot and fine-tuned Laya on the same temporal folds and decide whether it stays"
     status: in_progress
