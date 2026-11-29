@@ -10,11 +10,17 @@ publish.workspace = true
 name = "cryptobot"
 path = "src/main.rs"
 
+[features]
+# Reserved for `crates/live` (keystore, signing, broadcasting); it adds that dependency
+# when it exists. The default build must not contain any signing crate.
+live = []
+
 [dependencies]
 bot-core = { version = "0.1.0", path = "../core" }
 model = { path = "../model" }
 clap = { version = "4.6.10", features = ["derive"] }
 collect = { version = "0.1.0", path = "../collect" }
+exec = { path = "../exec" }
 serde = { version = "1.0.229", features = ["derive"] }
 sim = { path = "../sim" }
 store = { version = "0.1.0", path = "../store" }
@@ -24,6 +30,7 @@ toml = "1.2.3"
 tracing-subscriber = "0.3.23"
 
 [dev-dependencies]
+serde_json = "1.0.154"
 tempfile = "3.27.0"
 
 [lints]

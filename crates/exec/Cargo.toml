@@ -1,0 +1,25 @@
+[package]
+name = "exec"
+description = "Paper execution on live data: live feed, audit log, alerts and the operator kill switch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "exec"
+
+[dependencies]
+bot-core = { path = "../core" }
+chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sim = { path = "../sim" }
+toml = "1.2.3"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+store = { path = "../store" }
+tempfile = "3.27.0"

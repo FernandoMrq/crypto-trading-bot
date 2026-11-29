@@ -1,4 +1,5 @@
 mod dataset;
+mod paper;
 mod replay;
 mod report;
 
@@ -52,6 +53,16 @@ enum Command {
         #[command(subcommand)]
         action: DatasetAction,
     },
+    /// Run a strategy on the live store with simulated fills and an audit log (cannot sign)
+    Paper(paper::PaperArgs),
+    /// Mode, positions, today's result, data age and kill-switch state of the paper run
+    Status(paper::StatusArgs),
+    /// Set the kill switch: the paper loop rejects buys and still allows sells
+    Stop(paper::ControlArgs),
+    /// Clear the kill switch
+    Resume(paper::ControlArgs),
+    /// Replay a finished paper run's span and report how its decisions and fills differ
+    PaperCompare(paper::CompareArgs),
 }
 
 #[derive(Subcommand)]
@@ -367,6 +378,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Dataset {
             action: DatasetAction::Build(args),
         } => dataset::build(args)?,
+        Command::Paper(args) => {
+            let stop = spawn_shutdown_flag();
+            if let Some(secs) = args.max_seconds {
+                let flag = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    flag.store(true, Ordering::Relaxed);
+                });
+            }
+            tokio::task::spawn_blocking(move || paper::run(args, stop)).await??;
+        }
+        Command::Status(args) => paper::status(args)?,
+        Command::Stop(args) => paper::stop(args)?,
+        Command::Resume(args) => paper::resume(args)?,
+        Command::PaperCompare(args) => paper::compare(args)?,
     }
     Ok(())
 }

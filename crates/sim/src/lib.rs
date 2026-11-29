@@ -20,7 +20,7 @@ use bot_core::{
 
 pub use costs::{GasOp, GasUnits, SimConfig, after_tax, amount_out};
 pub use fill::{Fill, Outcome};
-pub use replay_feed::{ReplayFeed, ReplayOptions};
+pub use replay_feed::{ReplayFeed, ReplayOptions, read_window};
 pub use risk_approver::{RiskApprover, risk_config_from_toml};
 
 use fill::{Market, settle};
@@ -117,6 +117,20 @@ pub fn run(
     config: &SimConfig,
     context: ContextConfig,
 ) -> Result<Report, SimError> {
+    run_observed(feed, strategy, approver, config, context, &mut |_| {})
+}
+
+/// [`run`] that also hands every fill (settlement or rejection) to `on_fill` the moment it
+/// is produced, so a long run can persist it before the feed ends. The observer cannot
+/// change the run.
+pub fn run_observed(
+    feed: &mut dyn EventFeed,
+    strategy: &mut dyn Strategy,
+    approver: &mut dyn Approver,
+    config: &SimConfig,
+    context: ContextConfig,
+    on_fill: &mut dyn FnMut(&Fill),
+) -> Result<Report, SimError> {
     let mut ctx = Context::new(context);
     let mut market = Market::new(context.pair_retention_ms);
     let mut book = PositionBook::default();
@@ -157,7 +171,9 @@ pub fn run(
             if priced.contains_key(&id) && market.passed(settle_after, &event, config) {
                 let prices = priced.remove(&id).flatten();
                 if let Some(order) = book.take_pending(id) {
-                    fills.push(settle(order, prices, &market, &mut book, config, cursor)?);
+                    let fill = settle(order, prices, &market, &mut book, config, cursor)?;
+                    on_fill(&fill);
+                    fills.push(fill);
                     if !book.is_involved(&pair) {
                         market.clear_evidence(&pair);
                     }
@@ -190,7 +206,11 @@ pub fn run(
                 Ok(block) => {
                     book.add_pending(intent, block, block + config.latency_blocks);
                 }
-                Err(reason) => fills.push(Fill::rejected(cursor, intent, &reason)),
+                Err(reason) => {
+                    let fill = Fill::rejected(cursor, intent, &reason);
+                    on_fill(&fill);
+                    fills.push(fill);
+                }
             }
         }
     }

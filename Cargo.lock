@@ -668,8 +668,10 @@ dependencies = [
  "bot-core",
  "clap",
  "collect",
+ "exec",
  "model",
  "serde",
+ "serde_json",
  "sim",
  "store",
  "strategies",
@@ -767,6 +769,20 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "exec"
+version = "0.1.0"
+dependencies = [
+ "bot-core",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sim",
+ "store",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]

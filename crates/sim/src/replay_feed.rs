@@ -114,6 +114,19 @@ impl EventFeed for ReplayFeed<'_> {
     }
 }
 
+/// Every event with `from_ms <= available_at_ms <= to_ms` (ticks included), in delivery
+/// order: what a replay of that window delivers. Live tailing reads windows with this so
+/// it matches replay by construction.
+pub fn read_window(
+    store: &Store,
+    from_ms: i64,
+    to_ms: i64,
+    opts: ReplayOptions,
+) -> Result<Vec<Event>, FeedError> {
+    let mut feed = ReplayFeed::new(store, from_ms, to_ms, opts)?;
+    std::iter::from_fn(|| feed.next()).collect()
+}
+
 fn read<R: StoreRow>(
     store: &Store,
     after: Option<Cursor>,

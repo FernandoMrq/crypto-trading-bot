@@ -7,19 +7,19 @@ execution: delegated
 todos:
   - id: paper-mode
     content: "Run the strategy pipeline on live data with simulated fills and a decision audit log"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high
   - id: ops-alerts-and-kill-switch
     content: "Add Telegram alerts, status, and an operator kill switch"
-    status: pending
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
   - id: keystore-wallet
     content: "Create and load the bot wallet from an encrypted keystore that never exposes the key"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: opus
     effort: high

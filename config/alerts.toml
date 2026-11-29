@@ -1,0 +1,10 @@
+# Where operator alerts go. No secrets belong in this file.
+# Only local sinks exist today; a channel that needs a token (Telegram) would read it
+# from a file outside the repository.
+# "file" appends JSON lines to `path`; "stdout" prints them.
+sink = "file"
+# Relative to the run folder of `cryptobot paper`, and to <data-dir>/paper for
+# `cryptobot stop` and `cryptobot resume`.
+path = "alerts.log"
+# No new row for this long while caught up raises `collector_stalled`.
+stall_after_secs = 600

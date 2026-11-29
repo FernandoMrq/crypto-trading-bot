@@ -17,7 +17,7 @@ a return; a replay that shows no edge is a valid outcome.
 | Leakage-free features, labels and walk-forward folds (`dataset build`) | implemented |
 | Calibrated gradient-boosted signal model (`research/`), `model_signal` replay; no edge established yet (see `.docs/research/model-card.md`) | implemented |
 | Laya advisor evaluation | [planned] |
-| Paper trading, alerts, kill switch | [planned] |
+| Paper trading (simulated fills on live data), audit log, local alerts, kill switch | implemented (Telegram alerts [planned]) |
 | Encrypted bot wallet and live trading behind a gate | [planned] |
 
 Plans: [`.docs/plans/`](.docs/plans/). Current focus: [`.docs/STATUS.md`](.docs/STATUS.md).
@@ -96,6 +96,21 @@ cryptobot replay --strategy model_signal --from <t> --to <t> --model-dir researc
 ```
 
 `train` writes, per fold, `model.onnx` and `model.json` (dataset id, feature manifest hash, calibration, thresholds, seed, library versions) plus `report.json`; `artifacts/` is git-ignored. The Rust side (`crates/model`) uses pure-Rust `tract-onnx`, refuses a model built for another feature manifest, and gives no opinion (never a buy) on missing, non-finite or out-of-range inputs. `replay --diagnostic-no-risk` replaces the risk engine for a labelled, non-tradable ranking check.
+
+## Paper trading
+
+`cryptobot paper` runs a strategy on the store the collector fills, with the replay engine's
+risk checks and fill model and no ability to sign (the default build has no signing crate; a
+test checks the dependency tree). It only reads the store, so it runs beside the collector.
+Operation, alerts and the kill switch: [`.docs/ops/runbook.md`](.docs/ops/runbook.md).
+
+```bash
+cargo run --release -p cryptobot -- paper --strategy filtered_new_pair   # until Ctrl-C
+cargo run --release -p cryptobot -- status
+cargo run --release -p cryptobot -- stop      # kill switch: buys rejected, sells allowed
+cargo run --release -p cryptobot -- resume
+cargo run --release -p cryptobot -- paper-compare --run-dir <data-dir>/paper/<run-id>
+```
 
 ## History
 
