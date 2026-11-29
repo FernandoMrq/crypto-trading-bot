@@ -25,13 +25,13 @@ todos:
     effort: medium
   - id: baseline-strategies
     content: "Implement rule-based baselines for new pairs and a kline momentum check"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
   - id: backtest-report-and-holdout
     content: "Produce deterministic run reports with walk-forward windows and a locked holdout period"
-    status: pending
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high

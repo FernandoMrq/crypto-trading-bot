@@ -1,0 +1,21 @@
+[package]
+name = "strategies"
+description = "Rule-based baseline strategies and shared exit rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "strategies"
+
+[dependencies]
+bot-core = { path = "../core" }
+# Pure hashing for configuration hashes; no IO.
+sha2 = "0.11.2"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.154"

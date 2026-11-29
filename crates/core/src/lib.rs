@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod event;
 pub mod feed;
 pub mod intent;
+pub mod pricing;
 pub mod risk;
 pub mod rows;
 pub mod strategy;
@@ -17,8 +18,12 @@ pub use context::{Context, ContextConfig, LiquiditySummary, PairState};
 pub use cursor::Cursor;
 pub use event::Event;
 pub use feed::{EventFeed, FeedError};
-pub use intent::{OrderIntent, Side};
-pub use risk::{Check, RejectReason, RiskConfig, RiskDecision, RiskEngine, RiskState};
+pub use intent::{KLINE_PAIR_PREFIX, OrderIntent, Side};
+pub use pricing::{after_tax, amount_out};
+pub use risk::{
+    Check, RejectReason, RiskConfig, RiskDecision, RiskEngine, RiskState, SellEvidence,
+    measured_tax_bps, sell_evidence,
+};
 pub use rows::{
     Gap, Kline, KlineSource, Pair, PairEvent, PairEventKind, Sellable, Table, TokenSnapshot,
 };

@@ -2,7 +2,9 @@
 
 mod costs;
 mod fill;
+pub mod holdout;
 mod replay_feed;
+pub mod report;
 mod risk_approver;
 
 use std::collections::BTreeMap;

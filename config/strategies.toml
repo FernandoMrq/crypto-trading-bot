@@ -1,0 +1,55 @@
+# Baseline strategy parameters. Changing any value changes that strategy's configuration
+# hash. Amounts are wei (1 BNB = 1000000000000000000). Thresholds err toward not trading.
+
+# How every AMM order is sized and protected.
+[order]
+# WBNB on BSC: only pairs against it are traded.
+quote_token = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+# 0.01 BNB per buy; must stay within config/risk.toml max_spend_per_trade_wei.
+max_spend_wei = 10000000000000000
+# min_receive sits this far below what the current reserves promise (new pairs move fast).
+slippage_bps = 1500
+# An intent expires this long after its decision.
+expiry_ms = 30000
+# Same values as config/sim.toml and config/risk.toml; keep them in step.
+unknown_tax_bps = 1000
+tax_method = "simulate_v1"
+
+# Shared exit rules, evaluated on the pair's current reserves against cost.
+[exits]
+take_profit_bps = 5000
+stop_loss_bps = 3000
+# 30 minutes.
+max_hold_ms = 1800000
+# Sell when the quote reserve is half of what it was at entry.
+liquidity_drop_bps = 5000
+# Wait this long before repeating a sell intent for the same pair.
+retry_ms = 30000
+
+# Entry window shared by buy_every_new_pair and filtered_new_pair.
+[new_pair]
+# 2 minutes after the pair became known.
+min_age_ms = 120000
+# A pair older than 10 minutes is not "new".
+max_age_ms = 600000
+# Latest Sync at most this old at the decision (same as risk max_data_age_ms).
+max_data_age_ms = 15000
+
+[filtered_new_pair]
+# 2 BNB of quote reserve (same as risk min_quote_liquidity_wei).
+min_quote_liquidity_wei = 2000000000000000000
+max_tax_bps = 500
+min_lp_burned_share_bps = 5000
+# Same evidence rule as the risk engine (config/risk.toml min_observed_sells).
+min_observed_sells = 3
+
+# Replay-only engine check on Binance klines; not a tradable strategy.
+[kline_momentum]
+symbol = "BNBUSDT"
+interval = "1m"
+lookback = 20
+hold_bars = 10
+notional_wei = 10000000000000000
+# Per side, charged on each round trip by the report.
+cost_bps = 10
+expiry_ms = 30000

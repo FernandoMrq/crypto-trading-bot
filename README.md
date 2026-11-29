@@ -65,6 +65,23 @@ cargo run -p cryptobot -- --version
 cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
+## Replay
+
+`cryptobot replay` runs a baseline strategy over stored data without letting it see the future, charges the fill model's costs, and writes `runs/<id>/` (git-ignored) in the current directory.
+
+```bash
+cargo run --release -p cryptobot -- replay --strategy filtered_new_pair \
+  --from 2026-11-24 --to 2026-11-28 --seed 1 --data-dir ~/.local/share/cryptobot
+```
+
+- **Strategies**: `no_trade`, `buy_every_new_pair`, `filtered_new_pair`, `kline_momentum`; parameters in `config/strategies.toml`. `kline_momentum` is an engine check valued at bar closes with a fixed cost, not a tradable result.
+- **Range**: `--from` inclusive, `--to` exclusive; RFC 3339, `YYYY-MM-DD` or Unix milliseconds. `--latency N` overrides `config/sim.toml`.
+- **Files**: `run.json` (strategy, version, configuration and manifest hashes, git commit, seed), `trades.csv`, `equity.csv`, `metrics.json`. The same inputs give a byte-identical `metrics.json`.
+- **Headline** is the net result in BNB after gas, fees and tax, with open positions marked at zero unless the token has a `Yes` sellability snapshot. Gross result is shown separately. Every output describes history through a cost model, not future results.
+- `--sweep` reruns at latency 2, 4, 8, 20 blocks and slippage caps 500, 1500, 3000 bps (`sweep.csv`). `--walk-forward 30:7` replays consecutive test windows (`walk_forward.csv`); there is no random split.
+- **Holdout**: `config/holdout.toml` defines a final period (a far-future placeholder until enough data exists). A range touching it is refused unless `--unlock-holdout`, and each unlock is appended to `runs/holdout-access.log`.
+- A range with recorded gaps is flagged in `metrics.json` with the total gap time.
+
 ## History
 
 Before 2026-11 this repository held a .NET 6 WinForms bot. It was removed; git history keeps it.

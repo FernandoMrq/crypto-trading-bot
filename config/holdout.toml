@@ -1,0 +1,8 @@
+# The final evaluation period: replays that touch it are refused without --unlock-holdout,
+# and every unlock is appended to runs/holdout-access.log.
+#
+# PLACEHOLDER range far in the future. Set it once, when enough data exists to spare a
+# final period, and never move it backwards: moving it back lets tuned code see data that
+# was meant to stay unseen. The range is half-open: `from` inclusive, `to` exclusive.
+from = "2027-06-01"
+to = "2027-07-01"

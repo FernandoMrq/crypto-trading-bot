@@ -625,9 +625,13 @@ dependencies = [
  "bot-core",
  "clap",
  "collect",
+ "serde",
+ "sim",
  "store",
+ "strategies",
  "tempfile",
  "tokio",
+ "toml",
  "tracing-subscriber",
 ]
 
@@ -1896,9 +1900,12 @@ name = "sim"
 version = "0.1.0"
 dependencies = [
  "bot-core",
+ "chrono",
  "serde",
  "serde_json",
+ "sha2",
  "store",
+ "strategies",
  "tempfile",
  "toml",
 ]
@@ -1967,6 +1974,15 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "strategies"
+version = "0.1.0"
+dependencies = [
+ "bot-core",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -1,3 +1,4 @@
+mod replay;
 mod report;
 
 use std::error::Error;
@@ -38,6 +39,8 @@ enum Command {
         #[command(subcommand)]
         action: DataAction,
     },
+    /// Replay stored data through a baseline strategy and write a run report
+    Replay(replay::ReplayArgs),
 }
 
 #[derive(Subcommand)]
@@ -334,6 +337,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 store.segments().len()
             );
         }
+        Command::Replay(args) => replay::run(args)?,
     }
     Ok(())
 }

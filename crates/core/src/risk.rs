@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{Context, OrderIntent, PairEventKind, PositionBook, Sellable, Side};
+use crate::{Context, OrderIntent, PairEventKind, PairState, PositionBook, Sellable, Side};
 
 const DAY_MS: i64 = 86_400_000;
 const BPS: u32 = 10_000;
@@ -298,52 +298,20 @@ impl RiskEngine {
             quote.0 >= c.min_quote_liquidity_wei,
         );
 
-        let snap = pair.snapshot();
-        let measured = snap.filter(|s| s.method == c.tax_method);
-        let tax = |v: Option<u32>| v.unwrap_or(c.unknown_tax_bps).min(BPS);
-        let tax_bps = tax(measured.and_then(|s| s.buy_tax_bps))
-            .max(tax(measured.and_then(|s| s.sell_tax_bps)));
+        let (tax_bps, measured) = measured_tax_bps(pair, &c.tax_method, c.unknown_tax_bps);
         r.check(
             "max_tax_bps",
             RejectReason::HighTax,
-            format!("{tax_bps} measured={}", measured.is_some()),
+            format!("{tax_bps} measured={measured}"),
             c.max_tax_bps,
             tax_bps <= c.max_tax_bps,
         );
 
-        let sellable = snap.map_or(Sellable::Unknown, |s| s.sellable);
-        let excluded: Vec<String> = snap
-            .into_iter()
-            .flat_map(|s| [s.creator.as_deref(), s.owner.as_deref()])
-            .flatten()
-            .map(str::to_lowercase)
-            .collect();
-        let is_excluded = |a: &str| excluded.contains(&a.to_lowercase());
-        let observed = pair
-            .swaps()
-            .iter()
-            .filter(|e| e.cursor() <= ctx.cursor())
-            .filter(|e| match &e.kind {
-                PairEventKind::Swap {
-                    sender,
-                    to,
-                    amount0_in,
-                    amount1_in,
-                    amount0_out,
-                    amount1_out,
-                } => {
-                    let sold = if token_is_0 {
-                        amount0_in.0 > 0 && amount1_out.0 > 0
-                    } else {
-                        amount1_in.0 > 0 && amount0_out.0 > 0
-                    };
-                    sold && !is_excluded(sender) && !is_excluded(to)
-                }
-                _ => false,
-            })
-            .count();
-        let evidence = sellable == Sellable::Yes
-            || (sellable != Sellable::No && observed >= c.min_observed_sells);
+        let SellEvidence {
+            sellable,
+            observed,
+            enough: evidence,
+        } = sell_evidence(ctx, pair, token_is_0, c.min_observed_sells);
         r.check(
             "sell_evidence",
             RejectReason::NoSellEvidence,
@@ -351,5 +319,72 @@ impl RiskEngine {
             format!("yes or observed >= {}", c.min_observed_sells),
             evidence,
         );
+    }
+}
+
+/// Worst of buy and sell tax in bps from the pair's latest snapshot when its `method`
+/// is `tax_method`, else `unknown_tax_bps` per side; and whether it was measured.
+pub fn measured_tax_bps(pair: &PairState, tax_method: &str, unknown_tax_bps: u32) -> (u32, bool) {
+    let measured = pair.snapshot().filter(|s| s.method == tax_method);
+    let tax = |v: Option<u32>| v.unwrap_or(unknown_tax_bps).min(BPS);
+    (
+        tax(measured.and_then(|s| s.buy_tax_bps)).max(tax(measured.and_then(|s| s.sell_tax_bps))),
+        measured.is_some(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SellEvidence {
+    pub sellable: Sellable,
+    /// Swaps selling the token for the quote by someone other than its creator or owner.
+    pub observed: usize,
+    /// A `Yes` snapshot, or no `No` snapshot and at least the required observed sells.
+    pub enough: bool,
+}
+
+/// The rule the risk engine applies to a buy, shared with strategies that filter on it.
+pub fn sell_evidence(
+    ctx: &Context,
+    pair: &PairState,
+    token_is_0: bool,
+    min_observed_sells: usize,
+) -> SellEvidence {
+    let snap = pair.snapshot();
+    let sellable = snap.map_or(Sellable::Unknown, |s| s.sellable);
+    let excluded: Vec<String> = snap
+        .into_iter()
+        .flat_map(|s| [s.creator.as_deref(), s.owner.as_deref()])
+        .flatten()
+        .map(str::to_lowercase)
+        .collect();
+    let is_excluded = |a: &str| excluded.contains(&a.to_lowercase());
+    let observed = pair
+        .swaps()
+        .iter()
+        .filter(|e| e.cursor() <= ctx.cursor())
+        .filter(|e| match &e.kind {
+            PairEventKind::Swap {
+                sender,
+                to,
+                amount0_in,
+                amount1_in,
+                amount0_out,
+                amount1_out,
+            } => {
+                let sold = if token_is_0 {
+                    amount0_in.0 > 0 && amount1_out.0 > 0
+                } else {
+                    amount1_in.0 > 0 && amount0_out.0 > 0
+                };
+                sold && !is_excluded(sender) && !is_excluded(to)
+            }
+            _ => false,
+        })
+        .count();
+    SellEvidence {
+        sellable,
+        observed,
+        enough: sellable == Sellable::Yes
+            || (sellable != Sellable::No && observed >= min_observed_sells),
     }
 }

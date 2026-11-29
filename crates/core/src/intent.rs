@@ -25,3 +25,8 @@ pub struct OrderIntent {
     pub min_receive: Amount,
     pub risk_budget: Amount,
 }
+
+/// Prefix of the synthetic pair name of intents on a kline market (`kline:<symbol>:<interval>`).
+/// No AMM pair carries it; the simulator cannot fill such an intent, and a report may
+/// value it at bar closes instead.
+pub const KLINE_PAIR_PREFIX: &str = "kline:";

@@ -1,0 +1,93 @@
+{
+  "disclaimer": "Result of replaying stored history through a cost model. It is not a forecast and says nothing about future results.",
+  "kind": "amm_replay",
+  "label": "AMM replay with the pessimistic fill model.",
+  "range": {
+    "from_ms": 1795737600000,
+    "to_ms": 1795741200000,
+    "from": "2026-11-27T00:00:00.000Z",
+    "to": "2026-11-27T01:00:00.000Z"
+  },
+  "net_result": {
+    "wei": "-14741151551430576",
+    "bnb": "-0.014741151551430576"
+  },
+  "net_result_marked_at_reserves": {
+    "wei": "-4892542218567690",
+    "bnb": "-0.004892542218567690"
+  },
+  "net_result_marked_at_zero": {
+    "wei": "-24589760884293462",
+    "bnb": "-0.024589760884293462"
+  },
+  "gross_result": {
+    "wei": "-11879890847154182",
+    "bnb": "-0.011879890847154182"
+  },
+  "realized_result": {
+    "wei": "-4589760884293462",
+    "bnb": "-0.004589760884293462"
+  },
+  "max_drawdown": {
+    "wei": "11070000000000000",
+    "bnb": "0.011070000000000000"
+  },
+  "trade_count": 5,
+  "closed_trades": 2,
+  "winning_trades": 1,
+  "win_rate": "0.5000",
+  "gas": {
+    "wei": "2140000000000000",
+    "bnb": "0.002140000000000000"
+  },
+  "dex_fee_estimate": {
+    "wei": "143985561693500",
+    "bnb": "0.000143985561693500"
+  },
+  "token_tax_estimate": {
+    "wei": "577275142582894",
+    "bnb": "0.000577275142582894"
+  },
+  "failed_transactions": 0,
+  "unsellable_or_rugged_positions": 1,
+  "unsellable_or_rugged_loss": {
+    "wei": "10000000000000000",
+    "bnb": "0.010000000000000000"
+  },
+  "turnover": {
+    "wei": "57550239115706538",
+    "bnb": "0.057550239115706538"
+  },
+  "intents": 7,
+  "rejected_orders": {
+    "risk: HighTax": 1
+  },
+  "open_positions": {
+    "count": 2,
+    "cost": {
+      "wei": "20000000000000000",
+      "bnb": "0.020000000000000000"
+    },
+    "marked_at_reserves": {
+      "wei": "19697218665725772",
+      "bnb": "0.019697218665725772"
+    },
+    "marked_at_zero": {
+      "wei": "0",
+      "bnb": "0.000000000000000000"
+    },
+    "marked_headline": {
+      "wei": "9848609332862886",
+      "bnb": "0.009848609332862886"
+    },
+    "pending_orders_unsettled": 0
+  },
+  "gaps": {
+    "flagged": true,
+    "gaps_delivered": 1,
+    "total_gap_ms": 300000,
+    "tables": [
+      "pair_events"
+    ]
+  }
+}
