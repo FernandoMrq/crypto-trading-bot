@@ -36,12 +36,15 @@ todos:
     executor: general-purpose
     model: sonnet
     effort: high
+    commit: "cce93c2 feat(collect): capture pancakeswap pairs and token snapshots"
   - id: collector-daemon
     content: "Run collection continuously with resume, health, and a data-quality report"
     status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
+    commit: "926f0d1 feat(bot): run collectors continuously with a data report"
+status_note: '2026-11-29: done in 926f0d1 feat(bot): run collectors continuously with a data report'
 ---
 
 ## Summary

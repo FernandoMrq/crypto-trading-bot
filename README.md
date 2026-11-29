@@ -13,7 +13,7 @@ a return; a replay that shows no edge is a valid outcome.
 | Rust workspace, domain types (`Cursor`, integer `Amount`) | implemented |
 | Local immutable data store | implemented |
 | Binance kline, BSC pair and token snapshot collectors, `collect run` daemon, `data report` | implemented |
-| No-lookahead replay, cost model, risk engine | [planned] |
+| No-lookahead replay, cost model, risk engine, baselines, `replay` reports | implemented |
 | Numeric signal model, Laya advisor evaluation | [planned] |
 | Paper trading, alerts, kill switch | [planned] |
 | Encrypted bot wallet and live trading behind a gate | [planned] |

@@ -17,12 +17,14 @@ todos:
     executor: general-purpose
     model: opus
     effort: high
+    commit: "407a99c feat(sim): add no-lookahead replay with realistic fills"
   - id: intent-and-risk
     content: "Add order intents and the fail-closed risk engine with a kill switch"
     status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
+    commit: "3923ead feat(core): add order intents and a fail-closed risk engine"
   - id: baseline-strategies
     content: "Implement rule-based baselines for new pairs and a kline momentum check"
     status: completed
@@ -35,6 +37,8 @@ todos:
     executor: general-purpose
     model: sonnet
     effort: high
+    commit: "a43ca78 feat(sim): add baseline strategies and reproducible reports"
+status_note: '2026-11-29: done in a43ca78 feat(sim): add baseline strategies and reproducible reports'
 ---
 
 ## Summary
