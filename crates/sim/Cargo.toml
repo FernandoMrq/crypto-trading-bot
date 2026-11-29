@@ -10,7 +10,10 @@ publish.workspace = true
 name = "sim"
 
 [dependencies]
+# Same versions as `store`: the dataset files are Parquet, like the store's tables.
+arrow = { version = "60.2.0", default-features = false }
 bot-core = { path = "../core" }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow"] }
 chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

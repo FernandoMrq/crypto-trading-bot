@@ -5,6 +5,7 @@ pub mod book;
 pub mod context;
 pub mod cursor;
 pub mod event;
+pub mod features;
 pub mod feed;
 pub mod intent;
 pub mod pricing;
@@ -14,7 +15,7 @@ pub mod strategy;
 
 pub use amount::{Amount, AmountError};
 pub use book::{PendingOrder, Position, PositionBook};
-pub use context::{Context, ContextConfig, LiquiditySummary, PairState};
+pub use context::{Context, ContextConfig, CreatorPair, LiquiditySummary, PairOutcome, PairState};
 pub use cursor::Cursor;
 pub use event::Event;
 pub use feed::{EventFeed, FeedError};

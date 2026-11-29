@@ -1,0 +1,13 @@
+# Labels and splits (plan 3). Every value is part of the dataset identifier; so are the
+# exits and sizing of config/strategies.toml and the fill model of config/sim.toml.
+# The label of a decision point is the outcome of the standard buy (strategies.toml
+# `order`, replayed through the fill model) and the shared exits, over the horizon.
+# Horizon = exits.max_hold_ms + settle_grace_ms. 60 s covers execution latency, the sell
+# evidence window and one sell retry (retry_ms 30 s) after the time limit fires.
+settle_grace_ms = 60000
+# Walk-forward folds: the labelled rows, in time order, are cut into folds + 1 blocks of equal
+# row count (new pairs arrive unevenly, so equal spans of time would leave folds empty); fold i validates on
+# block i and trains on every row decided at least one embargo before block i starts.
+folds = 3
+# Embargo = horizon + this. Never below the horizon (checked), so overlapping labels are purged.
+embargo_extra_ms = 0

@@ -751,7 +751,7 @@ fn summary_cells(m: &Metrics) -> Vec<String> {
     ]
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -760,7 +760,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// SHA-256 of the manifest lines whose cursor range intersects the run's range, in
 /// manifest order: the segments the run could have read.
-fn manifest_hash(store: &Store, from_ms: i64, to_ms: i64) -> Result<(String, usize), ReportError> {
+pub(crate) fn manifest_hash(
+    store: &Store,
+    from_ms: i64,
+    to_ms: i64,
+) -> Result<(String, usize), ReportError> {
     let (lo, hi) = (Cursor::new(from_ms, 0), Cursor::end_of(to_ms - 1));
     let mut text = String::new();
     let mut count = 0;

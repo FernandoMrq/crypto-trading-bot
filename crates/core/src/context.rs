@@ -19,6 +19,16 @@ pub struct ContextConfig {
     pub max_klines: usize,
     /// A pair is tracked while `now_ms < creation available_at_ms + pair_retention_ms`.
     pub pair_retention_ms: i64,
+    /// Reserve points (one per `Sync`) kept per pair, newest last.
+    pub max_reserve_points: usize,
+    /// A pair's outcome is judged on events up to this long after its creation.
+    pub outcome_horizon_ms: i64,
+    /// A pair is `Rugged` when its liquidity value (`sqrt(reserve0 * reserve1)`, which
+    /// swaps never lower) falls to this many bps below its peak inside the horizon.
+    pub rug_drop_bps: u32,
+    /// Creators remembered (first seen, first dropped) and pairs kept per creator.
+    pub max_creators: usize,
+    pub max_creator_pairs: usize,
 }
 
 impl Default for ContextConfig {
@@ -27,7 +37,50 @@ impl Default for ContextConfig {
             max_swaps: 256,
             max_klines: 512,
             pair_retention_ms: 24 * 3_600_000,
+            max_reserve_points: 256,
+            outcome_horizon_ms: 31 * 60_000,
+            rug_drop_bps: 5000,
+            max_creators: 10_000,
+            max_creator_pairs: 32,
         }
+    }
+}
+
+/// What the delivered events say happened to a pair's liquidity inside the horizon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairOutcome {
+    /// The horizon has not closed yet.
+    Pending,
+    /// Closed, but a pair-data gap touched it, so nothing is claimed.
+    Unknown,
+    Rugged,
+    Survived,
+}
+
+/// One earlier pair of a creator and what is known about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatorPair {
+    pub pair: String,
+    /// `available_at_ms` of the `PairCreated` row.
+    pub created_ms: i64,
+    pub outcome: PairOutcome,
+}
+
+#[derive(Debug, Clone)]
+struct OutcomeTrack {
+    peak_liquidity: f64,
+    rugged: bool,
+    tainted: bool,
+    outcome: PairOutcome,
+}
+
+impl OutcomeTrack {
+    fn close(&mut self) {
+        self.outcome = match (self.tainted, self.rugged) {
+            (true, _) => PairOutcome::Unknown,
+            (false, true) => PairOutcome::Rugged,
+            (false, false) => PairOutcome::Survived,
+        };
     }
 }
 
@@ -48,9 +101,39 @@ pub struct PairState {
     liquidity: LiquiditySummary,
     snapshot: Option<TokenSnapshot>,
     stale_until_ms: Option<i64>,
+    /// `(available_at_ms, reserve0, reserve1)` per `Sync`, oldest first.
+    reserve_points: VecDeque<(i64, Amount, Amount)>,
+    /// `available_at_ms` of the newest swap dropped for space.
+    swaps_evicted_ms: Option<i64>,
+    /// Lowercased creator, known once a snapshot names it.
+    creator: Option<String>,
+    track: OutcomeTrack,
 }
 
 impl PairState {
+    /// Creator named by the first snapshot that had one.
+    pub fn creator(&self) -> Option<&str> {
+        self.creator.as_deref()
+    }
+
+    pub fn outcome(&self) -> PairOutcome {
+        self.track.outcome
+    }
+
+    /// Reserves as of `ms`: the latest `Sync` with `available_at_ms <= ms`, if still kept.
+    pub fn reserves_at(&self, ms: i64) -> Option<(Amount, Amount)> {
+        self.reserve_points
+            .iter()
+            .rev()
+            .find(|(at, _, _)| *at <= ms)
+            .map(|(_, r0, r1)| (*r0, *r1))
+    }
+
+    /// Whether every swap delivered after `since_ms` is still kept.
+    pub fn swaps_complete_since(&self, since_ms: i64) -> bool {
+        self.swaps_evicted_ms.is_none_or(|e| e <= since_ms)
+    }
+
     /// The `PairCreated` row that started tracking.
     pub fn pair(&self) -> &Pair {
         &self.pair
@@ -94,8 +177,14 @@ pub struct Context {
     pairs: BTreeMap<String, PairState>,
     /// Creation order, which is delivery order, so expiry pops from the front.
     created: VecDeque<(i64, String)>,
+    /// `(close_ms, pair)` in creation order; the horizon is constant, so close order too.
+    closing: VecDeque<(i64, String)>,
     klines: BTreeMap<(String, String), VecDeque<Kline>>,
     last_gaps: Vec<Gap>,
+    /// Gaps delivered within the retention period, in delivery order.
+    gaps: VecDeque<Gap>,
+    creators: BTreeMap<String, VecDeque<CreatorPair>>,
+    creator_order: VecDeque<String>,
 }
 
 impl Context {
@@ -106,8 +195,12 @@ impl Context {
             last_block: None,
             pairs: BTreeMap::new(),
             created: VecDeque::new(),
+            closing: VecDeque::new(),
             klines: BTreeMap::new(),
             last_gaps: Vec::new(),
+            gaps: VecDeque::new(),
+            creators: BTreeMap::new(),
+            creator_order: VecDeque::new(),
         }
     }
 
@@ -124,6 +217,7 @@ impl Context {
         }
         self.cursor = cursor;
         self.expire();
+        self.close_due();
         match event {
             Event::Kline(k) => {
                 let window = self
@@ -135,7 +229,11 @@ impl Context {
             Event::PairCreated(p) => {
                 self.see_block(p.block_number);
                 if !self.pairs.contains_key(&p.pair) && self.is_live(p.available_at_ms) {
+                    let close_ms = p
+                        .available_at_ms
+                        .saturating_add(self.config.outcome_horizon_ms);
                     self.created.push_back((p.available_at_ms, p.pair.clone()));
+                    self.closing.push_back((close_ms, p.pair.clone()));
                     self.pairs.insert(
                         p.pair.clone(),
                         PairState {
@@ -146,13 +244,26 @@ impl Context {
                             liquidity: LiquiditySummary::default(),
                             snapshot: None,
                             stale_until_ms: None,
+                            reserve_points: VecDeque::new(),
+                            swaps_evicted_ms: None,
+                            creator: None,
+                            track: OutcomeTrack {
+                                peak_liquidity: 0.0,
+                                rugged: false,
+                                tainted: false,
+                                outcome: PairOutcome::Pending,
+                            },
                         },
                     );
                 }
             }
             Event::PairEvent(e) => {
                 self.see_block(e.block_number);
-                let max_swaps = self.config.max_swaps;
+                let (max_swaps, max_points, rug_bps) = (
+                    self.config.max_swaps,
+                    self.config.max_reserve_points,
+                    self.config.rug_drop_bps,
+                );
                 if let Some(state) = self.pairs.get_mut(&e.pair) {
                     match &e.kind {
                         PairEventKind::Sync { reserve0, reserve1 } => {
@@ -161,9 +272,26 @@ impl Context {
                             if state.stale_until_ms.is_some_and(|t| e.event_time_ms >= t) {
                                 state.stale_until_ms = None;
                             }
+                            push_tracked(
+                                &mut state.reserve_points,
+                                (e.available_at_ms, *reserve0, *reserve1),
+                                max_points,
+                            );
+                            let t = &mut state.track;
+                            if t.outcome == PairOutcome::Pending {
+                                let liquidity = (reserve0.0 as f64 * reserve1.0 as f64).sqrt();
+                                t.peak_liquidity = t.peak_liquidity.max(liquidity);
+                                let floor = t.peak_liquidity
+                                    * f64::from(10_000 - rug_bps.min(10_000))
+                                    / 10_000.0;
+                                t.rugged |= liquidity <= floor;
+                            }
                         }
                         PairEventKind::Swap { .. } => {
-                            push_bounded(&mut state.swaps, e.clone(), max_swaps);
+                            if let Some(old) = push_tracked(&mut state.swaps, e.clone(), max_swaps)
+                            {
+                                state.swaps_evicted_ms = Some(old.available_at_ms);
+                            }
                         }
                         PairEventKind::Mint { .. } => {
                             state.liquidity.mints += 1;
@@ -177,8 +305,17 @@ impl Context {
                 }
             }
             Event::Snapshot(s) => {
+                let creator = s.creator.as_deref().map(str::to_lowercase);
+                let mut named = None;
                 if let Some(state) = self.pairs.get_mut(&s.pair) {
                     state.snapshot = Some(s.clone());
+                    if let (None, Some(c)) = (&state.creator, creator) {
+                        state.creator = Some(c.clone());
+                        named = Some((c, state.pair.available_at_ms, state.track.outcome));
+                    }
+                }
+                if let Some((creator, created_ms, outcome)) = named {
+                    self.remember_creator(creator, s.pair.clone(), created_ms, outcome);
                 }
             }
             Event::Gap(g) => {
@@ -186,10 +323,19 @@ impl Context {
                     for state in self.pairs.values_mut() {
                         state.stale_until_ms =
                             Some(state.stale_until_ms.map_or(g.to_ms, |t| t.max(g.to_ms)));
+                        // Anything still inside its horizon lost part of its history.
+                        if state.track.outcome == PairOutcome::Pending
+                            && g.to_ms > state.pair.available_at_ms
+                        {
+                            state.track.tainted = true;
+                        }
                     }
                 }
                 self.last_gaps.retain(|old| old.table != g.table);
                 self.last_gaps.push(g.clone());
+                let oldest = self.now_ms().saturating_sub(self.config.pair_retention_ms);
+                self.gaps.retain(|old| old.to_ms >= oldest);
+                self.gaps.push_back(g.clone());
             }
             Event::Tick { .. } => {}
         }
@@ -229,6 +375,75 @@ impl Context {
         self.last_gaps.iter().find(|g| g.table == table)
     }
 
+    /// Whether a gap delivered so far in `tables` overlaps `[from_ms, to_ms]`. Only gaps
+    /// of the last `pair_retention_ms` are kept, which bounds how far back it can answer.
+    pub fn gap_overlaps(&self, tables: &[Table], from_ms: i64, to_ms: i64) -> bool {
+        self.gaps
+            .iter()
+            .any(|g| tables.contains(&g.table) && g.from_ms <= to_ms && g.to_ms >= from_ms)
+    }
+
+    /// Earlier pairs of a creator (lowercase address), oldest first, with what is known of
+    /// each by now. Built from delivered events only.
+    pub fn creator_pairs(&self, creator: &str) -> impl Iterator<Item = &CreatorPair> {
+        self.creators.get(creator).into_iter().flatten()
+    }
+
+    fn remember_creator(&mut self, creator: String, pair: String, created_ms: i64, o: PairOutcome) {
+        if !self.creators.contains_key(&creator) {
+            self.creator_order.push_back(creator.clone());
+            while self.creator_order.len() > self.config.max_creators {
+                if let Some(old) = self.creator_order.pop_front() {
+                    self.creators.remove(&old);
+                }
+            }
+        }
+        let max = self.config.max_creator_pairs;
+        let list = self.creators.entry(creator).or_default();
+        push_tracked(
+            list,
+            CreatorPair {
+                pair,
+                created_ms,
+                outcome: o,
+            },
+            max,
+        );
+    }
+
+    /// Settles a pair's outcome: from the events up to its horizon (all that were applied,
+    /// because this runs before the first later event), or `Unknown` if it left early.
+    fn settle_outcome(&mut self, pair: &str, early: bool) {
+        let Some(state) = self.pairs.get_mut(pair) else {
+            return;
+        };
+        if state.track.outcome != PairOutcome::Pending {
+            return;
+        }
+        state.track.tainted |= early;
+        state.track.close();
+        let (creator, outcome) = (state.creator.clone(), state.track.outcome);
+        if let Some(entry) = creator
+            .and_then(|c| self.creators.get_mut(&c))
+            .and_then(|l| l.iter_mut().find(|e| e.pair == pair))
+        {
+            entry.outcome = outcome;
+        }
+    }
+
+    /// Settles every pair whose horizon ended strictly before now, so an event stamped
+    /// exactly at the close still counts and nothing later does.
+    fn close_due(&mut self) {
+        while let Some((close_ms, _)) = self.closing.front() {
+            if *close_ms >= self.now_ms() {
+                break;
+            }
+            if let Some((_, pair)) = self.closing.pop_front() {
+                self.settle_outcome(&pair, false);
+            }
+        }
+    }
+
     fn see_block(&mut self, block: u64) {
         self.last_block = Some(self.last_block.map_or(block, |b| b.max(block)));
     }
@@ -243,17 +458,25 @@ impl Context {
                 break;
             }
             if let Some((_, pair)) = self.created.pop_front() {
+                self.settle_outcome(&pair, true);
                 self.pairs.remove(&pair);
             }
         }
     }
 }
 
-fn push_bounded<T>(window: &mut VecDeque<T>, item: T, max: usize) {
+/// Pushes and returns the newest item dropped to stay within `max`, if any.
+fn push_tracked<T>(window: &mut VecDeque<T>, item: T, max: usize) -> Option<T> {
     window.push_back(item);
+    let mut dropped = None;
     while window.len() > max {
-        window.pop_front();
+        dropped = window.pop_front();
     }
+    dropped
+}
+
+fn push_bounded<T>(window: &mut VecDeque<T>, item: T, max: usize) {
+    push_tracked(window, item, max);
 }
 
 #[cfg(test)]

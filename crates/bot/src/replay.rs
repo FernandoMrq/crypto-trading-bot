@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sim::holdout::parse_time_ms;
+use sim::labels::ProbeBuild;
 use sim::report::{ReplayRequest, StrategyBuild, WalkForward, replay};
 use store::Store;
 use strategies::{
@@ -147,6 +148,21 @@ impl StrategyConfigs {
             max_age_ms: n.max_age_ms,
             max_data_age_ms: n.max_data_age_ms,
         }
+    }
+
+    /// The standard buy behind the dataset labels: `buy_every_new_pair` held to one
+    /// tick-wide age window, so it buys a pair on exactly one decision tick, then exits
+    /// through the shared rules.
+    pub fn label_probe(&self, min_age_ms: i64, max_age_ms: i64) -> Result<ProbeBuild, String> {
+        let mut cfg = self.new_pair_config(None);
+        cfg.min_age_ms = min_age_ms;
+        cfg.max_age_ms = max_age_ms;
+        let s = NewPair::buy_every(cfg);
+        Ok(ProbeBuild {
+            config_hash: s.config_hash().to_owned(),
+            max_hold_ms: self.exits.max_hold_ms,
+            strategy: Box::new(s),
+        })
     }
 
     /// The named strategy; `slippage_bps` replaces the configured cap (the sweep uses it).
@@ -324,6 +340,19 @@ mod tests {
             builds[2].config_hash
         );
         assert!(c.build("nope", None).is_err());
+    }
+
+    #[test]
+    fn label_probe_buys_in_a_one_tick_window_and_carries_the_shared_exits() {
+        let c =
+            StrategyConfigs::from_toml(include_str!("../../../config/strategies.toml")).unwrap();
+
+        let probe = c.label_probe(120_000, 122_999).unwrap();
+        let other = c.label_probe(300_000, 302_999).unwrap();
+
+        assert_eq!(probe.max_hold_ms, 1_800_000);
+        assert_eq!(probe.strategy.name(), BUY_EVERY_NEW_PAIR);
+        assert_ne!(probe.config_hash, other.config_hash);
     }
 
     #[test]

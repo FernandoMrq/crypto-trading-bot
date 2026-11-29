@@ -1,0 +1,17 @@
+# Model inputs (plan 3). Changing any value changes the feature manifest hash, and with
+# it every dataset identifier built from it. Times are milliseconds.
+# WBNB on BSC: only pairs against it get decision points (same as strategies.toml order).
+quote_token = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+# A row is taken on the first tick at or after each of these ages after pair creation:
+# 2, 5, 15 and 60 minutes. Ascending.
+decision_ages_ms = [120000, 300000, 900000, 3600000]
+# Windows of the reserve, swap and volume features: 1, 5 and 15 minutes. A window longer
+# than the pair's age is missing.
+windows_ms = [60000, 300000, 900000]
+# Binance klines of the market features (symbols must be collected, see binance-symbols.toml).
+market_symbols = ["BNBUSDT", "BTCUSDT"]
+kline_interval = "1m"
+# Return and realized volatility over the last 5, 15 and 60 bars.
+kline_windows = [5, 15, 60]
+# Snapshot methods in id order (the `snapshot_method` feature is the index of the latest).
+snapshot_methods = ["simulate_v1", "eth_call"]

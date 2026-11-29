@@ -1,3 +1,4 @@
+mod dataset;
 mod replay;
 mod report;
 
@@ -41,6 +42,16 @@ enum Command {
     },
     /// Replay stored data through a baseline strategy and write a run report
     Replay(replay::ReplayArgs),
+    /// Model inputs computed from the replay context
+    Features {
+        #[command(subcommand)]
+        action: FeaturesAction,
+    },
+    /// Training datasets: features, labels and walk-forward folds
+    Dataset {
+        #[command(subcommand)]
+        action: DatasetAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -58,6 +69,18 @@ enum DataAction {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum FeaturesAction {
+    /// Write the decision points of a range as one Parquet file
+    Export(dataset::ExportArgs),
+}
+
+#[derive(Subcommand)]
+enum DatasetAction {
+    /// Features, labels, fold assignments and a summary under one dataset identifier
+    Build(dataset::BuildArgs),
 }
 
 #[derive(Subcommand)]
@@ -338,6 +361,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         Command::Replay(args) => replay::run(args)?,
+        Command::Features {
+            action: FeaturesAction::Export(args),
+        } => dataset::export(args)?,
+        Command::Dataset {
+            action: DatasetAction::Build(args),
+        } => dataset::build(args)?,
     }
     Ok(())
 }

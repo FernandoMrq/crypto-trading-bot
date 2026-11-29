@@ -1,11 +1,14 @@
 //! Replay of stored data through the same contracts a live run uses.
 
 mod costs;
+pub mod dataset;
 mod fill;
 pub mod holdout;
+pub mod labels;
 mod replay_feed;
 pub mod report;
 mod risk_approver;
+pub mod splits;
 
 use std::collections::BTreeMap;
 use std::fmt;

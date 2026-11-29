@@ -7,19 +7,19 @@ execution: delegated
 todos:
   - id: feature-pipeline
     content: "Compute features from the strategy context with one implementation for replay and live"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high
   - id: labels-and-splits
     content: "Generate cost-aware labels after the horizon closes and chronological splits with an embargo"
-    status: pending
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high
   - id: gbt-training
     content: "Train and calibrate the gradient-boosted model in the research project and export it"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: sonnet
     effort: medium
