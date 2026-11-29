@@ -23,21 +23,22 @@ todos:
     executor: general-purpose
     model: sonnet
     effort: medium
+    commit: "6c25171 feat(collect): ingest verified binance kline archives"
   - id: bsc-pair-collector
     content: "Collect PancakeSwap V2 new pairs and their events through free RPC endpoints with integrity checks"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high
   - id: token-snapshot
     content: "Record point-in-time token facts and sellability at capture time"
-    status: pending
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high
   - id: collector-daemon
     content: "Run collection continuously with resume, health, and a data-quality report"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: sonnet
     effort: medium
@@ -407,8 +408,8 @@ Test flow; kill-and-restart test against a fake RPC.
 
 | Risk | Evidence | Impact | Confidence | Mitigation |
 |---|---|---|---|---|
-| Free history for new tokens is shallow | Probe on 2026-11-28: public logs empty at 500,000 blocks back, archive needs a token | Faithful new-token training needs weeks of forward collection | CONFIRMED | Start the daemon first; Binance history validates the engine meanwhile |
-| State-override support on free RPC | Not probed | Without it, sellability is observational | UNKNOWN | `token-snapshot` first step; method stored per row |
+| Free history for new tokens is shallow | 2026-11-29: topic-only logs on 48.club reach 1M-3M blocks back (1,000-block queries); blockrazor reaches 6M-15M back (~31 days, 25-block queries); publicnode caps address filters at 10 | About a month of pair events can be backfilled; older history needs forward collection | CONFIRMED | Topic-only queries filtered locally; daemon keeps collecting forward |
+| State-override support on free RPC | 2026-11-29: `eth_call` state overrides work on publicnode and the bnbchain dataseeds; `eth_simulateV1` works on publicnode and bnbchain dataseeds; no endpoint serves old state | Simulated sellability only at capture time; backfilled pairs rely on observed sells | CONFIRMED | `token-snapshot` uses `eth_simulateV1`; plan 2 risk accepts observed sells as evidence |
 | Free endpoints change limits or disappear | Three of eight probed endpoints failed | Collection stalls | CONFIRMED | Endpoint pool with probe and failover; free-tier keys are an option that costs nothing |
 | Volume of new pairs | About 6,000 new V2 pairs per day by extrapolation | Tracking cost and disk growth | HYPOTHESIS | Tracking window and batch size are configuration; the report shows disk usage |
 | Old wallet data in git history | `context.db` is tracked, has a `Wallets` table with a `PrivateKey` column, and the repo has a GitHub remote | Any key stored there must be treated as exposed | CONFIRMED (schema); content not read | Never reuse that wallet; history rewrite is the owner's decision and is not part of this plan |

@@ -204,7 +204,8 @@ Make every order an explicit, auditable intent and put a deterministic risk engi
 
 - `OrderIntent` states reason, strategy version, configuration hash, input cursor, expiry, maximum spend, minimum receive, and risk budget. Buy and sell are distinct; a strategy cannot produce a transfer.
 - The risk engine returns `Approve` or `Reject(reason)`; missing or stale data rejects. No path approves by default.
-- Limits in `config/risk.toml`: maximum spend per trade, maximum open positions, per-token exposure, daily loss, data age, minimum pair liquidity, maximum tax, and `sellable` must be `true`.
+- Limits in `config/risk.toml`: maximum spend per trade, maximum open positions, per-token exposure, daily loss, data age, minimum pair liquidity, and maximum tax.
+- Sellability evidence is required before a buy: either the latest snapshot says `Yes` (simulated round trip), or at least `min_observed_sells` swaps that sold the token for WBNB, from addresses other than the pair creator, happened before the decision. `Unknown` alone rejects. (Free endpoints serve no archive state, so backfilled pairs only have the observed evidence; measured 2026-11-29.)
 - A kill-switch flag rejects every new buy; sells and reads stay allowed.
 - Reaching the daily loss limit locks buys until the next day.
 - Every decision is recorded with the rule version and the values it compared.

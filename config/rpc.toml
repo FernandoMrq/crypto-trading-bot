@@ -1,0 +1,58 @@
+# Public BSC JSON-RPC endpoints; no credentials belong in this file.
+# role = "logs": must serve topic-only eth_getLogs (no address filter); probed at start,
+#   and excluded from logs when the probe fails.
+# role = "state": chain id, finalized head, eth_call and eth_simulateV1 (token snapshots).
+canary_pair = "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae" # WBNB/USDT V2, active every block
+canary_min_blocks = 20
+track_hours = 72
+cycle_blocks = 40
+backfill_cycle_blocks = 1000
+backfill_concurrency = 1
+loop_sleep_secs = 10
+
+# Token snapshots: creation + offsets, then every snapshot_every_min until track_hours ends.
+[snapshots]
+sim_spend_wei = 10000000000000000 # 0.01 BNB per simulated buy
+snapshot_offsets_min = [1, 4, 14, 59]
+snapshot_every_min = 360
+snapshot_max_lag_s = 120
+
+[[endpoints]]
+url = "https://bsc-rpc.publicnode.com"
+role = "state"
+min_interval_ms = 250
+
+[[endpoints]]
+url = "https://bsc-dataseed.bnbchain.org"
+role = "state"
+min_interval_ms = 250
+
+[[endpoints]]
+url = "https://bsc-dataseed1.defibit.io"
+role = "state"
+min_interval_ms = 250
+
+[[endpoints]]
+url = "https://bsc-dataseed1.ninicoin.io"
+role = "state"
+min_interval_ms = 250
+
+[[endpoints]]
+url = "https://rpc-bsc.48.club"
+role = "logs"
+min_interval_ms = 250
+
+[[endpoints]]
+url = "https://0.48.club"
+role = "logs"
+min_interval_ms = 250
+
+[[endpoints]]
+url = "https://bsc.blockrazor.xyz"
+role = "logs"
+min_interval_ms = 100
+
+[[endpoints]]
+url = "https://bsc.drpc.org"
+role = "logs"
+min_interval_ms = 1000
