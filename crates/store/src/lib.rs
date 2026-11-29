@@ -7,7 +7,7 @@ pub mod raw;
 pub mod scan;
 pub mod tables;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -71,7 +71,7 @@ pub trait Normalizer {
 pub struct Store {
     root: PathBuf,
     manifest: Mutex<Vec<ManifestEntry>>,
-    keys: Mutex<HashMap<Table, HashSet<String>>>,
+    keys: Mutex<tables::KeyIndex>,
 }
 
 impl Store {
@@ -88,9 +88,30 @@ impl Store {
         std::fs::create_dir_all(root)?;
         Ok(Store {
             root: root.to_path_buf(),
-            manifest: Mutex::new(manifest::load(root)?),
-            keys: Mutex::new(HashMap::new()),
+            manifest: Mutex::new(manifest::load(root, true)?),
+            keys: Mutex::new(tables::KeyIndex::new(tables::DEFAULT_LOADED_DATES)),
         })
+    }
+
+    /// For readers (reports) that may run beside a live writer: creates nothing and never
+    /// repairs the manifest. Do not append through it.
+    pub fn open_read_only(root: &Path) -> Result<Store> {
+        Ok(Store {
+            root: root.to_path_buf(),
+            manifest: Mutex::new(manifest::load(root, false)?),
+            keys: Mutex::new(tables::KeyIndex::new(tables::DEFAULT_LOADED_DATES)),
+        })
+    }
+
+    /// Keeps the dedupe keys of at most `n` UTC dates per table in memory (default 3).
+    pub fn with_loaded_dates(self, n: usize) -> Store {
+        lock(&self.keys).keep = n.max(1);
+        self
+    }
+
+    /// Date key sets currently held in memory, over all tables.
+    pub fn loaded_date_sets(&self) -> usize {
+        lock(&self.keys).sets.values().map(HashMap::len).sum()
     }
 
     pub fn root(&self) -> &Path {
@@ -107,7 +128,7 @@ impl Store {
                 std::fs::remove_dir_all(&tables)?;
                 manifest::sync_dir(&self.root)?;
             }
-            keys.clear();
+            keys.sets.clear();
         }
         for entry in self.segments() {
             let bytes = self.read_raw(&entry.id())?;

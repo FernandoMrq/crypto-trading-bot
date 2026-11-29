@@ -1,0 +1,29 @@
+# systemd USER unit that keeps the collectors running (BSC head, token snapshots, Binance tail).
+#
+# Install (does not need root):
+#   mkdir -p ~/.local/share/cryptobot/bin ~/.config/systemd/user
+#   cp target/release/cryptobot ~/.local/share/cryptobot/bin/
+#   cp config/rpc.toml ~/.local/share/cryptobot/rpc.toml
+#   cp config/binance-symbols.toml ~/.local/share/cryptobot/binance-symbols.toml
+#   cp deploy/cryptobot-collect.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cryptobot-collect
+# Keep it running without a login session:
+#   loginctl enable-linger "$USER"
+# Follow it:  journalctl --user -u cryptobot-collect -f
+# Stop it before `cryptobot data rebuild` (both need the data-dir lock).
+[Unit]
+Description=cryptobot data collectors
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/cryptobot/bin/cryptobot collect run --rpc-config %h/.local/share/cryptobot/rpc.toml --binance-config %h/.local/share/cryptobot/binance-symbols.toml --data-dir %h/.local/share/cryptobot
+Restart=on-failure
+RestartSec=30
+# SIGTERM: every task finishes its current unit of work and the process exits 0.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

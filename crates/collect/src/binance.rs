@@ -109,6 +109,12 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (y, m, d)
 }
 
+/// UTC `(year, month)` of a Unix-millisecond time.
+pub fn month_of_ms(ms: i64) -> (i32, u32) {
+    let (y, m, _) = civil_from_days(ms.div_euclid(DAY_MS));
+    (y, m)
+}
+
 fn month_start_ms(y: i32, m: u32) -> i64 {
     days_from_civil(y, m, 1) * DAY_MS
 }

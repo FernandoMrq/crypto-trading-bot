@@ -7,7 +7,7 @@
 //! Log queries carry only a topic filter (free nodes cap address arrays at 10 or refuse
 //! them), so the pool returns every matching log and the caller filters locally.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -76,12 +76,29 @@ pub struct ProbeRow {
     pub depth_blocks: u64,
 }
 
+/// Scheme and host only: a path or query may carry an API token and must not reach logs.
+pub fn redact_url(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit('@').next().unwrap_or_default();
+    if scheme.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{scheme}://{host}")
+    }
+}
+
 pub fn probe_table(rows: &[ProbeRow]) -> String {
     let mut out = String::from("endpoint | usable | logs | max range | depth (blocks) | note");
     for r in rows {
         out.push_str(&format!(
             "\n{} | {} | {} | {} | {} | {}",
-            r.url, r.usable, r.logs, r.max_range, r.depth_blocks, r.note
+            redact_url(&r.url),
+            r.usable,
+            r.logs,
+            r.max_range,
+            r.depth_blocks,
+            r.note
         ));
     }
     out
@@ -132,12 +149,55 @@ struct Endpoint {
     min_interval: Duration,
     last: Mutex<Option<Instant>>,
     /// Whether this endpoint may serve logs (role and probe agree).
-    logs: bool,
-    max_range: u64,
-    depth: u64,
+    logs: AtomicBool,
+    max_range: AtomicU64,
+    /// Soft preference only: endpoints whose probed depth covers a block are tried first.
+    depth: AtomicU64,
+    /// No requests before this instant after a rate-limit answer.
+    cooldown_until: std::sync::Mutex<Option<Instant>>,
+    rate_hits: AtomicU64,
 }
 
+const RATE_COOLDOWN_START_SECS: u64 = 5;
+const RATE_COOLDOWN_CAP_SECS: u64 = 300;
+
 impl Endpoint {
+    fn logs(&self) -> bool {
+        self.logs.load(Ordering::Relaxed)
+    }
+
+    fn max_range(&self) -> u64 {
+        self.max_range.load(Ordering::Relaxed)
+    }
+
+    fn depth(&self) -> u64 {
+        self.depth.load(Ordering::Relaxed)
+    }
+
+    fn cooling(&self) -> bool {
+        let guard = self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Exponential cooldown (5 s doubling, 5 min cap) after a rate-limit answer.
+    fn rate_limited(&self) {
+        let hits = self.rate_hits.fetch_add(1, Ordering::Relaxed).min(10);
+        let secs = (RATE_COOLDOWN_START_SECS << hits).min(RATE_COOLDOWN_CAP_SECS);
+        *self
+            .cooldown_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Instant::now() + Duration::from_secs(secs));
+        tracing::warn!(endpoint = %redact_url(&self.url), secs, "rate limited, backing off");
+    }
+
+    fn served(&self) {
+        self.rate_hits.store(0, Ordering::Relaxed);
+    }
+
     async fn pace(&self) {
         let mut last = self.last.lock().await;
         if let Some(at) = *last {
@@ -161,6 +221,11 @@ fn hex_quantity(n: u64) -> String {
 
 pub fn parse_quantity(v: &Value) -> Option<u64> {
     u64::from_str_radix(v.as_str()?.strip_prefix("0x")?, 16).ok()
+}
+
+fn is_rate_limit(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("rate") || m.contains("too many requests") || m.contains("429")
 }
 
 fn is_range_error(msg: &str) -> bool {
@@ -193,9 +258,11 @@ impl<H: HttpPost> RpcPool<H> {
                 role: e.role,
                 min_interval: Duration::from_millis(e.min_interval_ms),
                 last: Mutex::new(None),
-                logs: e.role == Role::Logs,
-                max_range: MAX_RANGES[0],
-                depth: u64::MAX,
+                logs: AtomicBool::new(e.role == Role::Logs),
+                max_range: AtomicU64::new(MAX_RANGES[0]),
+                depth: AtomicU64::new(u64::MAX),
+                cooldown_until: std::sync::Mutex::new(None),
+                rate_hits: AtomicU64::new(0),
             })
             .collect();
         Self {
@@ -209,7 +276,7 @@ impl<H: HttpPost> RpcPool<H> {
 
     /// `true` when no endpoint can serve logs.
     pub fn has_no_log_endpoint(&self) -> bool {
-        !self.eps.iter().any(|e| e.logs)
+        !self.eps.iter().any(|e| e.logs())
     }
 
     /// Lets the pool skip endpoints whose proven depth does not reach a requested block.
@@ -221,8 +288,8 @@ impl<H: HttpPost> RpcPool<H> {
     pub fn max_depth(&self) -> u64 {
         self.eps
             .iter()
-            .filter(|e| e.logs)
-            .map(|e| e.depth)
+            .filter(|e| e.logs())
+            .map(|e| e.depth())
             .max()
             .unwrap_or(0)
     }
@@ -235,8 +302,15 @@ impl<H: HttpPost> RpcPool<H> {
             .post_json(&ep.url, body.to_string().as_bytes())
             .await
             .map_err(|e| CallError::Other(format!("transport: {e}")))?;
-        let v: Value = serde_json::from_slice(&r.body)
-            .map_err(|_| CallError::Other(format!("http {} without json", r.status)))?;
+        let v: Value = match serde_json::from_slice(&r.body) {
+            Ok(v) => v,
+            Err(_) => {
+                if r.status == 429 {
+                    ep.rate_limited();
+                }
+                return Err(CallError::Other(format!("http {} without json", r.status)));
+            }
+        };
         if let Some(err) = v.get("error") {
             let msg = err
                 .get("message")
@@ -245,15 +319,21 @@ impl<H: HttpPost> RpcPool<H> {
                 .chars()
                 .take(300)
                 .collect::<String>();
-            return Err(if is_range_error(&msg) {
-                CallError::Range(msg)
-            } else {
-                CallError::Other(msg)
-            });
+            if is_range_error(&msg) {
+                return Err(CallError::Range(msg));
+            }
+            if is_rate_limit(&msg) {
+                ep.rate_limited();
+            }
+            return Err(CallError::Other(msg));
         }
         if r.status != 200 {
+            if r.status == 429 {
+                ep.rate_limited();
+            }
             return Err(CallError::Other(format!("http {}", r.status)));
         }
+        ep.served();
         v.get("result")
             .cloned()
             .ok_or_else(|| CallError::Other("response without result".into()))
@@ -432,18 +512,22 @@ impl<H: HttpPost> RpcPool<H> {
         let head = self.head.load(Ordering::Relaxed);
         let mut notes = Vec::new();
         let mut splittable = false;
-        let mut order: Vec<&Endpoint> = self.eps.iter().filter(|e| e.logs).collect();
-        order.sort_by_key(|e| std::cmp::Reverse(e.max_range));
+        let mut order: Vec<&Endpoint> = self.eps.iter().filter(|e| e.logs()).collect();
+        // Endpoints whose probed depth covers the range come first, but none is skipped:
+        // a probe can be wrong.
+        let covers = |e: &Endpoint| head == 0 || head.saturating_sub(f) <= e.depth();
+        order.sort_by_key(|e| (!covers(e), std::cmp::Reverse(e.max_range())));
         for ep in order {
-            if head > 0 && head.saturating_sub(f) > ep.depth {
-                notes.push(format!("{}: does not serve block {f}", ep.url));
+            if ep.cooling() {
+                notes.push(format!("{}: cooling down after a rate limit", ep.url));
                 continue;
             }
-            if t - f + 1 > ep.max_range {
+            if t - f + 1 > ep.max_range() {
                 splittable = true;
                 notes.push(format!(
                     "{}: range above its limit {}",
-                    ep.url, ep.max_range
+                    ep.url,
+                    ep.max_range()
                 ));
                 continue;
             }
@@ -542,12 +626,17 @@ impl<H: HttpPost> RpcPool<H> {
     pub async fn probe(&mut self, topics: &[&str]) -> Vec<ProbeRow> {
         let eps = std::mem::take(&mut self.eps);
         let mut rows = Vec::new();
-        for mut ep in eps {
-            let row = self.probe_one(&mut ep, topics).await;
+        for ep in eps {
+            let (row, measured) = self.probe_one(&ep, topics).await;
             tracing::info!(
-                url = %row.url, usable = row.usable, logs = row.logs, max_range = row.max_range,
+                url = %redact_url(&row.url), usable = row.usable, logs = row.logs, max_range = row.max_range,
                 depth = row.depth_blocks, note = %row.note, "endpoint probe"
             );
+            ep.logs.store(measured.is_some(), Ordering::Relaxed);
+            if let Some((range, depth)) = measured {
+                ep.max_range.store(range, Ordering::Relaxed);
+                ep.depth.store(depth, Ordering::Relaxed);
+            }
             if row.usable {
                 self.eps.push(ep);
             }
@@ -556,7 +645,29 @@ impl<H: HttpPost> RpcPool<H> {
         rows
     }
 
-    async fn probe_one(&self, ep: &mut Endpoint, topics: &[&str]) -> ProbeRow {
+    /// Probes again while the pool is in use. It only ever upgrades: an endpoint that probes
+    /// as a log endpoint is enabled with the fresh measurements, one that fails keeps its
+    /// previous state, so a single bad probe cannot sideline an endpoint for a whole run.
+    pub async fn reprobe(&self, topics: &[&str]) -> Vec<ProbeRow> {
+        let mut rows = Vec::new();
+        for ep in self.eps.iter().filter(|e| e.role == Role::Logs) {
+            let (row, measured) = self.probe_one(ep, topics).await;
+            if let Some((range, depth)) = measured {
+                ep.max_range.store(range, Ordering::Relaxed);
+                ep.depth.store(depth, Ordering::Relaxed);
+                ep.logs.store(true, Ordering::Relaxed);
+            }
+            tracing::info!(
+                url = %redact_url(&row.url), logs = row.logs, max_range = row.max_range,
+                depth = row.depth_blocks, "endpoint re-probe"
+            );
+            rows.push(row);
+        }
+        rows
+    }
+
+    /// The row plus `(max_range, depth)` when the endpoint serves topic-only logs.
+    async fn probe_one(&self, ep: &Endpoint, topics: &[&str]) -> (ProbeRow, Option<(u64, u64)>) {
         let mut row = ProbeRow {
             url: ep.url.clone(),
             usable: false,
@@ -569,18 +680,17 @@ impl<H: HttpPost> RpcPool<H> {
             Ok(v) if v.as_str() == Some(BSC_CHAIN_ID) => {}
             Ok(v) => {
                 row.note = format!("dropped: chain id {v}");
-                return row;
+                return (row, None);
             }
             Err(e) => {
                 row.note = format!("dropped: eth_chainId failed: {}", e.message());
-                return row;
+                return (row, None);
             }
         }
         row.usable = true;
-        ep.logs = false;
         if ep.role == Role::State {
             row.note = "state role".into();
-            return row;
+            return (row, None);
         }
         let head = match self.rpc(ep, "eth_blockNumber", &json!([])).await {
             Ok(v) => parse_quantity(&v),
@@ -588,25 +698,25 @@ impl<H: HttpPost> RpcPool<H> {
         };
         let Some(head) = head else {
             row.note = "excluded from logs: eth_blockNumber failed".into();
-            return row;
+            return (row, None);
         };
         let top = head.saturating_sub(PROBE_TOP_MARGIN);
-        ep.max_range = 0;
+        let mut max_range = 0;
         for range in MAX_RANGES {
             if self
                 .canary_in_topic_query(ep, top.saturating_sub(range - 1), top, topics)
                 .await
             {
-                ep.max_range = range;
+                max_range = range;
                 break;
             }
         }
-        if ep.max_range == 0 {
+        if max_range == 0 {
             row.note = "excluded from logs: no topic-only eth_getLogs with the canary".into();
-            return row;
+            return (row, None);
         }
-        ep.depth = PROBE_TOP_MARGIN;
-        let window = PROBE_WINDOW.min(ep.max_range);
+        let mut depth = PROBE_TOP_MARGIN;
+        let window = PROBE_WINDOW.min(max_range);
         for offset in DEPTH_OFFSETS {
             let hi = head.saturating_sub(offset);
             if hi < window {
@@ -619,12 +729,11 @@ impl<H: HttpPost> RpcPool<H> {
             {
                 break;
             }
-            ep.depth = offset;
+            depth = offset;
         }
-        ep.logs = true;
         row.logs = true;
-        row.max_range = ep.max_range;
-        row.depth_blocks = ep.depth;
-        row
+        row.max_range = max_range;
+        row.depth_blocks = depth;
+        (row, Some((max_range, depth)))
     }
 }

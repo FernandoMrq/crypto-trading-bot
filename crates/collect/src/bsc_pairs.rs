@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use store::{ManifestEntry, NormalizeError, NormalizedRows, Normalizer, SegmentMeta, Store};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::Instant;
 
 use crate::http::HttpPost;
 use crate::rpc_pool::{EndpointConfig, LogsOutcome, Request, RpcPool, parse_quantity};
@@ -66,6 +67,11 @@ pub struct Config {
     /// Cycles fetched at once while backfilling; results are still written in block order.
     pub backfill_concurrency: usize,
     pub loop_sleep_secs: u64,
+    /// A range that keeps failing on every endpoint is retried with backoff and recorded
+    /// as a gap only after this many seconds.
+    pub gap_after_secs: u64,
+    /// Log endpoints are probed again this often (minutes); 0 disables it.
+    pub reprobe_min: u64,
     pub snapshots: SnapshotConfig,
 }
 
@@ -80,6 +86,8 @@ impl Default for Config {
             backfill_cycle_blocks: 1000,
             backfill_concurrency: 1,
             loop_sleep_secs: 10,
+            gap_after_secs: 21_600,
+            reprobe_min: 15,
             snapshots: SnapshotConfig::default(),
         }
     }
@@ -425,6 +433,29 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// The cursor sits on a range that no endpoint could serve yet.
+struct Stall {
+    from: u64,
+    since: Instant,
+    attempts: u32,
+}
+
+/// 5 s, doubling, capped at 10 min.
+fn backoff(attempts: u32) -> Duration {
+    Duration::from_secs((5u64 << attempts.min(10)).min(600))
+}
+
+async fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
+    let end = Instant::now() + total;
+    while !stop.load(Ordering::Relaxed) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+    }
+}
+
 struct Clock {
     block: u64,
     ms: i64,
@@ -702,8 +733,26 @@ pub async fn collect_bsc_notify<H: HttpPost>(
     };
     let validate = validator(cfg.canary_pair.clone());
     let mut summary = Summary::default();
+    let mut stall: Option<Stall> = None;
+    let mut head_failures = 0u32;
+    let mut last_probe = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let head = pool.head().await.map_err(CollectError::Http)?;
+        if cfg.reprobe_min > 0 && last_probe.elapsed() >= Duration::from_secs(cfg.reprobe_min * 60)
+        {
+            pool.reprobe(&ALL_TOPICS).await;
+            last_probe = Instant::now();
+        }
+        let head = match pool.head().await {
+            Ok(h) => h,
+            Err(e) if opts.once => return Err(CollectError::Http(e)),
+            Err(e) => {
+                tracing::warn!(error = %e, "no endpoint answered for the head; retrying");
+                sleep_unless_stopped(backoff(head_failures), stop).await;
+                head_failures += 1;
+                continue;
+            }
+        };
+        head_failures = 0;
         pool.set_head(head.number);
         run.clock = Clock {
             block: head.anchor_block,
@@ -712,6 +761,7 @@ pub async fn collect_bsc_notify<H: HttpPost>(
         summary.head_block = head.number;
         let depth = pool.max_depth();
         summary.depth_cap = depth;
+        // Never skip forward: probed depth is only an endpoint preference when resuming.
         let mut next = match next_block(store) {
             Some(n) => n,
             None => {
@@ -725,19 +775,6 @@ pub async fn collect_bsc_notify<H: HttpPost>(
                 head.number.saturating_sub(opts.backfill_blocks.min(depth))
             }
         };
-        let floor = head.number.saturating_sub(depth);
-        if next < floor {
-            let gaps = run
-                .gap_docs(
-                    next,
-                    floor - 1,
-                    "older than the deepest proven log depth of every endpoint",
-                )
-                .into();
-            run.write_cycle(next, floor - 1, Vec::new(), gaps)?;
-            summary.gaps += 1;
-            next = floor;
-        }
         summary.start_block.get_or_insert(next);
         while next <= head.number && !stop.load(Ordering::Relaxed) {
             let parallel = if is_backfill(cfg, head.number - next + 1) {
@@ -757,7 +794,29 @@ pub async fn collect_bsc_notify<H: HttpPost>(
                     .map(|&(f, t)| pool.fetch_logs(f, t, &ALL_TOPICS, &validate)),
             )
             .await;
+            let mut retry = None;
             for ((f, t), outcome) in plan.into_iter().zip(fetched) {
+                if !outcome.failed.is_empty() {
+                    let s = match stall.take() {
+                        Some(s) if s.from == f => s,
+                        _ => Stall {
+                            from: f,
+                            since: Instant::now(),
+                            attempts: 0,
+                        },
+                    };
+                    if s.since.elapsed() < Duration::from_secs(cfg.gap_after_secs) {
+                        tracing::warn!(
+                            from = f,
+                            to = t,
+                            attempts = s.attempts + 1,
+                            "range failed on every endpoint; waiting"
+                        );
+                        retry = Some((f, s));
+                        break;
+                    }
+                }
+                stall = None;
                 let report = run.process(f, t, outcome)?;
                 summary.cycles += 1;
                 summary.blocks += t - f + 1;
@@ -765,18 +824,24 @@ pub async fn collect_bsc_notify<H: HttpPost>(
                 summary.events += report.events;
                 summary.gaps += report.gaps;
                 on_cycle(&report);
+                next = t + 1;
             }
-            next = start;
+            if let Some((f, mut s)) = retry {
+                next = f;
+                s.attempts += 1;
+                let attempts = s.attempts;
+                stall = Some(s);
+                if attempts % 3 == 0 {
+                    pool.reprobe(&ALL_TOPICS).await;
+                    last_probe = Instant::now();
+                }
+                sleep_unless_stopped(backoff(attempts - 1), stop).await;
+            }
         }
         if opts.once {
             break;
         }
-        for _ in 0..cfg.loop_sleep_secs {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        sleep_unless_stopped(Duration::from_secs(cfg.loop_sleep_secs), stop).await;
     }
     summary.depth_reached = summary
         .start_block

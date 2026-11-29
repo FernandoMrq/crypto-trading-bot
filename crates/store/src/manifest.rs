@@ -49,7 +49,8 @@ mod cursor_pair {
 
 const FILE: &str = "manifest.jsonl";
 
-pub(crate) fn load(root: &Path) -> Result<Vec<ManifestEntry>> {
+/// `repair` drops a torn last line from disk; read-only openers must not write.
+pub(crate) fn load(root: &Path, repair: bool) -> Result<Vec<ManifestEntry>> {
     let path = root.join(FILE);
     let mut text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -61,6 +62,12 @@ pub(crate) fn load(root: &Path) -> Result<Vec<ManifestEntry>> {
     if !text.is_empty() && !text.ends_with('\n') {
         let keep = text.rfind('\n').map_or(0, |i| i + 1);
         text.truncate(keep);
+        if !repair {
+            return text
+                .lines()
+                .map(|l| serde_json::from_str(l).map_err(Into::into))
+                .collect();
+        }
         let file = OpenOptions::new().write(true).open(&path)?;
         file.set_len(keep as u64)?;
         file.sync_all()?;

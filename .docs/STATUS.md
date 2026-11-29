@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Slice event-store of .docs/plans/2026-11-28-rust-foundation-and-market-data.plan.md"
+next_step: "Slice baseline-strategies of .docs/plans/2026-11-28-faithful-replay-and-baselines.plan.md (plan 2)"
 blocker: ""
 updated: 2026-11-29
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"

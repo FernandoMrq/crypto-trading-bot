@@ -619,9 +619,11 @@ dependencies = [
 name = "cryptobot"
 version = "0.1.0"
 dependencies = [
+ "bot-core",
  "clap",
  "collect",
  "store",
+ "tempfile",
  "tokio",
  "tracing-subscriber",
 ]

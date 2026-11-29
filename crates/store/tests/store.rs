@@ -405,3 +405,19 @@ fn every_row_type_round_trips_through_parquet() {
     };
     round_trip(vec![gap(Some(1), Some(u64::MAX)), gap(None, None)]);
 }
+
+#[test]
+fn loaded_date_sets_stay_bounded_and_append_stays_idempotent() {
+    const DAY: i64 = 86_400_000;
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap().with_loaded_dates(2);
+    let rows: Vec<Kline> = (0..10).map(|d| kline(d, d * DAY + 5, 0)).collect();
+    for row in &rows {
+        assert_eq!(store.append(std::slice::from_ref(row)).unwrap(), 1);
+        assert!(store.loaded_date_sets() <= 2);
+    }
+    // Dates 0..8 were evicted: re-appending reloads their partition and writes nothing.
+    assert_eq!(store.append(&rows).unwrap(), 0);
+    assert!(store.loaded_date_sets() <= 2);
+    assert_eq!(store.scan::<Kline>(Cursor::MAX).unwrap().len(), 10);
+}

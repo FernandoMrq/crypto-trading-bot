@@ -9,6 +9,10 @@ cycle_blocks = 40
 backfill_cycle_blocks = 1000
 backfill_concurrency = 1
 loop_sleep_secs = 10
+# A range failing on every endpoint is retried with backoff (5 s doubling, 10 min cap) and
+# becomes a gap only after this many seconds; log endpoints are re-probed every reprobe_min.
+gap_after_secs = 21600
+reprobe_min = 15
 
 # Token snapshots: creation + offsets, then every snapshot_every_min until track_hours ends.
 [snapshots]

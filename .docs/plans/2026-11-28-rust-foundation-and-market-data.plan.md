@@ -38,7 +38,7 @@ todos:
     effort: high
   - id: collector-daemon
     content: "Run collection continuously with resume, health, and a data-quality report"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: medium

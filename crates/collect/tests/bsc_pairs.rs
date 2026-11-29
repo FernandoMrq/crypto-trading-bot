@@ -254,7 +254,10 @@ fn config_with(extra: &str, endpoints: &[(&str, &str)]) -> Config {
 }
 
 fn config() -> Config {
-    config_with("", &[(STATE, "state"), (A, "logs"), (B, "logs")])
+    config_with(
+        "gap_after_secs = 0",
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    )
 }
 
 async fn collect_with(
@@ -843,4 +846,242 @@ async fn new_wbnb_pairs_are_announced_once_their_cycle_is_stored() {
     assert!(
         announced.contains(&WBNB_PAIR.to_owned()) && !announced.contains(&USDT_PAIR.to_owned())
     );
+}
+
+// ---- outage handling, re-probe and restarts ----
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+fn cfg_gap_after(secs: u64) -> Config {
+    config_with(
+        &format!("gap_after_secs = {secs}"),
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    )
+}
+
+fn once(backfill: u64) -> Options {
+    Options {
+        backfill_blocks: backfill,
+        once: true,
+    }
+}
+
+/// Transport that stops answering after `left` requests, so a timeout can drop the
+/// collector future in the middle of a run.
+struct Killer<'a> {
+    net: &'a Net,
+    left: AtomicUsize,
+}
+
+impl HttpPost for &Killer<'_> {
+    async fn post_json(&self, url: &str, body: &[u8]) -> Result<HttpResponse> {
+        let alive = self
+            .left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if !alive {
+            std::future::pending::<()>().await;
+        }
+        self.net.handle(url, &serde_json::from_slice(body).unwrap())
+    }
+}
+
+#[tokio::test]
+async fn flaky_depth_probe_does_not_jump_or_gap_on_resume() {
+    let baseline = baseline_hashes(FULL_HEAD).await;
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.set_head(SPLIT_HEAD);
+    collect(&store, &net, SPLIT_HEAD - FIRST_BLOCK, true).await;
+    net.set_head(FULL_HEAD);
+    for u in [A, B] {
+        net.tune(u, |b| b.depth = 200);
+    }
+    let cfg = config();
+    let mut pool = RpcPool::new(
+        &net,
+        &cfg.endpoints,
+        &cfg.canary_pair,
+        cfg.canary_min_blocks,
+    );
+    pool.probe(&ALL_TOPICS).await;
+    assert_eq!(pool.max_depth(), 200);
+    for u in [A, B] {
+        net.tune(u, |b| b.depth = u64::MAX);
+    }
+    let s = collect_bsc(
+        &store,
+        &pool,
+        &cfg,
+        &once(0),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.start_block, Some(SPLIT_HEAD + 1));
+    assert_eq!(s.gaps, 0);
+    assert!(all::<Gap>(&store).is_empty());
+    assert_contiguous(&store);
+    assert_eq!(hashes(&store), baseline);
+}
+
+#[tokio::test(start_paused = true)]
+async fn outage_shorter_than_gap_after_waits_and_loses_nothing() {
+    let baseline = baseline_hashes(FULL_HEAD).await;
+    let (_d, store) = open();
+    let net = Net::new(false);
+    for u in [A, B] {
+        net.tune(u, |b| b.logs_fail = true);
+    }
+    let cfg = cfg_gap_after(3600);
+    let driver = async {
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert!(store.segments().is_empty(), "cursor advanced during outage");
+        assert!(all::<Gap>(&store).is_empty());
+        for u in [A, B] {
+            net.tune(u, |b| b.logs_fail = false);
+        }
+    };
+    let (s, ()) = tokio::join!(
+        collect_with_cfg(&cfg, &store, &net, FULL_HEAD - FIRST_BLOCK),
+        driver
+    );
+    assert_eq!(s.gaps, 0);
+    assert!(all::<Gap>(&store).is_empty());
+    assert_contiguous(&store);
+    assert_eq!(hashes(&store), baseline);
+}
+
+async fn collect_with_cfg(cfg: &Config, store: &Store, net: &Net, backfill: u64) -> Summary {
+    collect_with(cfg, store, net, backfill, false)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn outage_longer_than_gap_after_records_exactly_one_gap() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    for u in [A, B] {
+        net.tune(u, |b| b.logs_fail = true);
+    }
+    let cfg = cfg_gap_after(60);
+    let pool = RpcPool::new(
+        &net,
+        &cfg.endpoints,
+        &cfg.canary_pair,
+        cfg.canary_min_blocks,
+    );
+    let stop = AtomicBool::new(false);
+    collect_bsc(&store, &pool, &cfg, &once(100), &stop, &mut |r| {
+        if r.gaps > 0 {
+            stop.store(true, Ordering::Relaxed);
+        }
+    })
+    .await
+    .unwrap();
+    let gaps = all::<Gap>(&store);
+    for table in [Table::Pairs, Table::PairEvents] {
+        assert_eq!(gaps.iter().filter(|g| g.table == table).count(), 1);
+    }
+    assert_contiguous(&store);
+}
+
+#[tokio::test]
+async fn reprobe_restores_an_endpoint_a_bad_probe_sidelined() {
+    let net = Net::new(false);
+    net.tune(A, |b| b.topic_only = false);
+    let cfg = config_with("", &[(STATE, "state"), (A, "logs")]);
+    let mut pool = RpcPool::new(
+        &net,
+        &cfg.endpoints,
+        &cfg.canary_pair,
+        cfg.canary_min_blocks,
+    );
+    pool.probe(&ALL_TOPICS).await;
+    assert!(pool.has_no_log_endpoint());
+    net.tune(A, |b| b.topic_only = true);
+    let rows = pool.reprobe(&ALL_TOPICS).await;
+    assert!(rows.iter().any(|r| r.url == A && r.logs));
+    assert!(!pool.has_no_log_endpoint());
+}
+
+#[tokio::test(start_paused = true)]
+async fn killed_collector_restarts_without_duplicates_or_holes() {
+    let baseline = baseline_hashes(FULL_HEAD).await;
+    let backfill = FULL_HEAD - FIRST_BLOCK;
+    let cfg = config();
+    let (_d, store) = open();
+    let net = Net::new(false);
+    // Kill between cycles: the transport goes silent and the timeout drops the future.
+    let killer = Killer {
+        net: &net,
+        left: AtomicUsize::new(2),
+    };
+    let pool = RpcPool::new(
+        &killer,
+        &cfg.endpoints,
+        &cfg.canary_pair,
+        cfg.canary_min_blocks,
+    );
+    let killed = tokio::time::timeout(
+        Duration::from_secs(5),
+        collect_bsc(
+            &store,
+            &pool,
+            &cfg,
+            &once(backfill),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        ),
+    )
+    .await;
+    assert!(killed.is_err(), "collector was not interrupted");
+    let partial = store.segments().len();
+    assert!(partial > 0);
+
+    // Kill between write_raw and append: the next cycle's segment is registered, its
+    // rows are not. Segments come from a complete reference run.
+    let (_rd, reference) = open();
+    collect(&reference, &net, backfill, false).await;
+    let last = store
+        .segments()
+        .iter()
+        .filter(|e| e.kind == KIND_LOGS)
+        .map(|e| e.cursor_to.seq)
+        .max()
+        .unwrap();
+    let next = reference
+        .segments()
+        .into_iter()
+        .find(|e| e.kind == KIND_LOGS && e.cursor_from.seq == last + 1)
+        .unwrap();
+    let bytes = reference.read_raw(&next.id()).unwrap();
+    store
+        .write_raw(
+            store::SegmentMeta {
+                source: next.source.clone(),
+                kind: next.kind.clone(),
+                cursor_from: next.cursor_from,
+                cursor_to: next.cursor_to,
+                retrieved_at_ms: next.retrieved_at_ms,
+                source_revision: next.source_revision.clone(),
+            },
+            &bytes,
+        )
+        .unwrap();
+
+    // Restart on the same store (and a fresh Store handle, as after a process restart).
+    drop(store);
+    let store = Store::open(_d.path()).unwrap();
+    let s = collect(&store, &net, backfill, false).await;
+    assert!(s.cycles > 0);
+    assert_contiguous(&store);
+    assert!(all::<Gap>(&store).is_empty());
+    assert_eq!(hashes(&store), baseline);
+    let again = collect(&store, &net, backfill, false).await;
+    assert_eq!(again.cycles, 0);
+    assert_eq!(hashes(&store), baseline);
 }

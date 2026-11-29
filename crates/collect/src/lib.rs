@@ -5,6 +5,7 @@ pub mod binance;
 pub mod bsc_pairs;
 pub mod http;
 pub mod rpc_pool;
+pub mod runner;
 pub mod token_snapshot;
 
 use store::{ManifestEntry, NormalizeError, NormalizedRows, Normalizer};

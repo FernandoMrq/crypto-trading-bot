@@ -1,3 +1,5 @@
+mod report;
+
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,6 +11,7 @@ use collect::binance::{self, Config};
 use collect::bsc_pairs::{self, CycleReport, Options};
 use collect::http::ReqwestHttp;
 use collect::rpc_pool::{RpcPool, probe_table};
+use collect::runner::{DataDirLock, RunOptions, run_all};
 use collect::token_snapshot;
 use store::Store;
 
@@ -30,6 +33,28 @@ enum Command {
         #[command(subcommand)]
         source: Source,
     },
+    /// Inspect or rebuild the local store
+    Data {
+        #[command(subcommand)]
+        action: DataAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum DataAction {
+    /// Coverage, gaps and disk usage (read-only, safe beside a running collector)
+    Report {
+        /// Defaults to $CRYPTOBOT_DATA_DIR, else ~/.local/share/cryptobot
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
+    /// Re-derive every table from the raw segments (refused while a collector runs)
+    Rebuild {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -44,6 +69,25 @@ enum Source {
         /// Defaults to $CRYPTOBOT_DATA_DIR, else ~/.local/share/cryptobot
         #[arg(long)]
         data_dir: Option<PathBuf>,
+    },
+    /// BSC collector, token snapshots and the Binance tail in one process (the daemon)
+    Run {
+        #[arg(long, default_value = "config/rpc.toml")]
+        rpc_config: PathBuf,
+        #[arg(long, default_value = "config/binance-symbols.toml")]
+        binance_config: PathBuf,
+        /// Defaults to $CRYPTOBOT_DATA_DIR, else ~/.local/share/cryptobot
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// On an empty store, start this many blocks behind the head (capped by probed depth)
+        #[arg(long, default_value_t = 0)]
+        backfill_blocks: u64,
+        /// First Binance month, as YYYY-MM (default: month of the oldest stored kline, else now)
+        #[arg(long)]
+        binance_from: Option<String>,
+        /// Minutes between Binance tail fetches
+        #[arg(long, default_value_t = 15)]
+        binance_every_min: u64,
     },
     /// PancakeSwap V2 pairs and their pair events from public BSC RPC endpoints
     Bsc {
@@ -79,6 +123,64 @@ async fn wait_for_shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+fn data_root(dir: Option<PathBuf>) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(match dir {
+        Some(d) => d,
+        None => Store::default_root()?,
+    })
+}
+
+fn spawn_shutdown_flag() -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    tokio::spawn(async move {
+        wait_for_shutdown().await;
+        flag.store(true, Ordering::Relaxed);
+    });
+    stop
+}
+
+async fn probed_pool(config: &bsc_pairs::Config) -> Result<RpcPool<ReqwestHttp>, Box<dyn Error>> {
+    let http = ReqwestHttp::new()?
+        .with_min_interval(std::time::Duration::ZERO)
+        .with_retries(1);
+    let mut pool = RpcPool::new(
+        http,
+        &config.endpoints,
+        &config.canary_pair,
+        config.canary_min_blocks,
+    );
+    let rows = pool.probe(&bsc_pairs::ALL_TOPICS).await;
+    println!("{}", probe_table(&rows));
+    println!(
+        "backfill capped at the deepest probed log depth: {} blocks",
+        pool.max_depth()
+    );
+    Ok(pool)
+}
+
+fn print_snapshots(t: &token_snapshot::SnapshotSummary) {
+    println!(
+        "snapshots taken: {} (sellable yes {}, no {}, unknown {}), failed: {}, skipped (already passed): {}, dropped (lag): {}, requests: {}",
+        t.taken, t.yes, t.no, t.unknown, t.failed, t.skipped_passed, t.dropped_lag, t.requests
+    );
+}
+
+fn print_bsc_summary(s: &bsc_pairs::Summary) {
+    println!(
+        "cycles: {}, blocks: {}, new pairs: {}, events: {}, gaps: {}, start block: {:?}, head: {}, depth reached: {} of cap {} blocks",
+        s.cycles,
+        s.blocks,
+        s.pairs,
+        s.events,
+        s.gaps,
+        s.start_block,
+        s.head_block,
+        s.depth_reached,
+        s.depth_cap
+    );
+}
+
 fn print_cycle(r: &CycleReport) {
     println!(
         "blocks {}..={} new pairs {} events {} gaps {} endpoint {}",
@@ -107,10 +209,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } => {
             let from = binance::parse_month(&from).ok_or("--from must look like 2026-10")?;
             let config = Config::from_toml(&std::fs::read_to_string(&config)?)?;
-            let root = match data_dir {
-                Some(d) => d,
-                None => Store::default_root()?,
-            };
+            let root = data_root(data_dir)?;
+            let _lock = DataDirLock::acquire(&root)?;
             let store = Store::open(&root)?;
             let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
             let s = binance::collect_binance(&store, &ReqwestHttp::new()?, &config, from, now_ms)
@@ -131,32 +231,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 },
         } => {
             let config = bsc_pairs::Config::from_toml(&std::fs::read_to_string(&config)?)?;
-            let root = match data_dir {
-                Some(d) => d,
-                None => Store::default_root()?,
-            };
+            let root = data_root(data_dir)?;
+            let _lock = DataDirLock::acquire(&root)?;
             let store = Store::open(&root)?;
-            let http = ReqwestHttp::new()?
-                .with_min_interval(std::time::Duration::ZERO)
-                .with_retries(1);
-            let mut pool = RpcPool::new(
-                http,
-                &config.endpoints,
-                &config.canary_pair,
-                config.canary_min_blocks,
-            );
-            let rows = pool.probe(&bsc_pairs::ALL_TOPICS).await;
-            println!("{}", probe_table(&rows));
-            println!(
-                "backfill capped at the deepest probed log depth: {} blocks",
-                pool.max_depth()
-            );
-            let stop = Arc::new(AtomicBool::new(false));
-            let flag = Arc::clone(&stop);
-            tokio::spawn(async move {
-                wait_for_shutdown().await;
-                flag.store(true, Ordering::Relaxed);
-            });
+            let pool = probed_pool(&config).await?;
+            let stop = spawn_shutdown_flag();
             let opts = Options {
                 backfill_blocks,
                 once,
@@ -185,32 +264,74 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             let (collected, snapped) = tokio::join!(collecting, snapshotting);
             match snapped {
-                Some(Ok(t)) => println!(
-                    "snapshots taken: {} (sellable yes {}, no {}, unknown {}), failed: {}, skipped (already passed): {}, dropped (lag): {}, requests: {}",
-                    t.taken,
-                    t.yes,
-                    t.no,
-                    t.unknown,
-                    t.failed,
-                    t.skipped_passed,
-                    t.dropped_lag,
-                    t.requests
-                ),
+                Some(Ok(t)) => print_snapshots(&t),
                 Some(Err(e)) => eprintln!("token snapshots stopped: {e}"),
                 None => {}
             }
-            let s = collected?;
+            print_bsc_summary(&collected?);
+        }
+        Command::Collect {
+            source:
+                Source::Run {
+                    rpc_config,
+                    binance_config,
+                    data_dir,
+                    backfill_blocks,
+                    binance_from,
+                    binance_every_min,
+                },
+        } => {
+            let bsc = bsc_pairs::Config::from_toml(&std::fs::read_to_string(&rpc_config)?)?;
+            let binance_cfg = Config::from_toml(&std::fs::read_to_string(&binance_config)?)?;
+            let binance_from = binance_from
+                .map(|m| binance::parse_month(&m).ok_or("--binance-from must look like 2026-10"))
+                .transpose()?;
+            let root = data_root(data_dir)?;
+            let _lock = DataDirLock::acquire(&root)?;
+            let store = Store::open(&root)?;
+            let pool = probed_pool(&bsc).await?;
+            let stop = spawn_shutdown_flag();
+            let opts = RunOptions {
+                backfill_blocks,
+                binance_from,
+                binance_every_min,
+            };
+            let binance_http = ReqwestHttp::new()?;
+            let r = run_all(
+                &store,
+                &pool,
+                &bsc,
+                &binance_cfg,
+                &binance_http,
+                &opts,
+                &stop,
+                &mut print_cycle,
+            )
+            .await;
+            match &r.snapshots {
+                Ok(t) => print_snapshots(t),
+                Err(e) => eprintln!("token snapshots stopped: {e}"),
+            }
+            println!("binance tail runs: {}", r.binance_runs);
+            print_bsc_summary(&r.bsc?);
+        }
+        Command::Data {
+            action: DataAction::Report { data_dir, days },
+        } => {
+            let store = Store::open_read_only(&data_root(data_dir)?)?;
+            let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+            print!("{}", report::render(&store, days, now_ms)?);
+        }
+        Command::Data {
+            action: DataAction::Rebuild { data_dir },
+        } => {
+            let root = data_root(data_dir)?;
+            let _lock = DataDirLock::acquire(&root)?;
+            let store = Store::open(&root)?;
+            store.rebuild(&collect::CombinedNormalizer)?;
             println!(
-                "cycles: {}, blocks: {}, new pairs: {}, events: {}, gaps: {}, start block: {:?}, head: {}, depth reached: {} of cap {} blocks",
-                s.cycles,
-                s.blocks,
-                s.pairs,
-                s.events,
-                s.gaps,
-                s.start_block,
-                s.head_block,
-                s.depth_reached,
-                s.depth_cap
+                "tables rebuilt from {} raw segments",
+                store.segments().len()
             );
         }
     }

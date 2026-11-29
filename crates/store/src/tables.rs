@@ -1,10 +1,11 @@
 //! Parquet tables: `tables/<table>/<yyyy-mm-dd of available_at>/part-<n>.parquet`.
 //!
-//! Each append writes new part files and never rewrites old ones. The key index is
-//! loaded lazily per table by reading the table once, then kept in memory.
+//! Each append writes new part files and never rewrites old ones. A row lives in the
+//! partition of its `available_at` date, so duplicates can only collide inside one date:
+//! the key index holds one set per (table, date), loaded lazily from that partition only,
+//! and the least recently used dates of a table are evicted.
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 
@@ -26,31 +27,81 @@ pub trait StoreRow: Sized + Clone + std::fmt::Debug {
     fn cursor(&self) -> Cursor;
 }
 
+pub(crate) const DEFAULT_LOADED_DATES: usize = 3;
+
+pub(crate) struct KeyIndex {
+    pub(crate) keep: usize,
+    tick: u64,
+    /// table -> date -> (last use, keys)
+    pub(crate) sets: HashMap<Table, HashMap<String, (u64, HashSet<String>)>>,
+}
+
+impl KeyIndex {
+    pub(crate) fn new(keep: usize) -> Self {
+        Self {
+            keep,
+            tick: 0,
+            sets: HashMap::new(),
+        }
+    }
+
+    fn evict(&mut self, table: Table) {
+        let Some(dates) = self.sets.get_mut(&table) else {
+            return;
+        };
+        while dates.len() > self.keep {
+            let Some(oldest) = dates
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(d, _)| d.clone())
+            else {
+                break;
+            };
+            dates.remove(&oldest);
+        }
+    }
+}
+
 impl Store {
     /// Writes the rows whose key is not stored yet and returns how many that was.
     pub fn append<R: StoreRow>(&self, rows: &[R]) -> Result<usize> {
-        let mut index = lock(&self.keys);
-        let known = match index.entry(R::TABLE) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(self.read_table::<R>()?.iter().map(R::key).collect()),
-        };
-
-        let mut seen = HashSet::new();
-        let mut by_day: BTreeMap<String, Vec<R>> = BTreeMap::new();
+        let mut by_day: BTreeMap<String, Vec<&R>> = BTreeMap::new();
         for row in rows {
-            let key = row.key();
-            if !known.contains(&key) && seen.insert(key) {
-                by_day
-                    .entry(date_dir(row.cursor().available_at_ms))
-                    .or_default()
-                    .push(row.clone());
+            by_day
+                .entry(date_dir(row.cursor().available_at_ms))
+                .or_default()
+                .push(row);
+        }
+        let mut index = lock(&self.keys);
+        let mut written = 0;
+        for (day, day_rows) in by_day {
+            index.tick += 1;
+            let tick = index.tick;
+            let dates = index.sets.entry(R::TABLE).or_default();
+            if !dates.contains_key(&day) {
+                let keys = self.read_day::<R>(&day)?.iter().map(R::key).collect();
+                dates.insert(day.clone(), (tick, keys));
             }
+            let Some((used, known)) = dates.get_mut(&day) else {
+                continue;
+            };
+            *used = tick;
+            let mut seen = HashSet::new();
+            let mut fresh = Vec::new();
+            for row in day_rows {
+                let key = row.key();
+                if !known.contains(&key) && seen.insert(key) {
+                    fresh.push(row.clone());
+                }
+            }
+            if fresh.is_empty() {
+                continue;
+            }
+            self.write_part(R::TABLE, &day, &R::to_batch(&fresh)?)?;
+            written += seen.len();
+            known.extend(seen);
         }
-        for (day, part_rows) in &by_day {
-            self.write_part(R::TABLE, day, &R::to_batch(part_rows)?)?;
-        }
-        let written = seen.len();
-        known.extend(seen);
+        index.evict(R::TABLE);
         Ok(written)
     }
 
@@ -79,16 +130,27 @@ impl Store {
         let table_dir = self.root.join("tables").join(R::TABLE.as_str());
         let mut out = Vec::new();
         for day in subdirs(&table_dir)? {
-            for part in parts(&day)? {
-                let reader =
-                    ParquetRecordBatchReaderBuilder::try_new(File::open(part)?)?.build()?;
-                for batch in reader {
-                    out.extend(R::from_batch(&batch?)?);
-                }
-            }
+            read_parts(&day, &mut out)?;
         }
         Ok(out)
     }
+
+    fn read_day<R: StoreRow>(&self, day: &str) -> Result<Vec<R>> {
+        let dir = self.root.join("tables").join(R::TABLE.as_str()).join(day);
+        let mut out = Vec::new();
+        read_parts(&dir, &mut out)?;
+        Ok(out)
+    }
+}
+
+fn read_parts<R: StoreRow>(dir: &std::path::Path, out: &mut Vec<R>) -> Result<()> {
+    for part in parts(dir)? {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(part)?)?.build()?;
+        for batch in reader {
+            out.extend(R::from_batch(&batch?)?);
+        }
+    }
+    Ok(())
 }
 
 fn subdirs(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
@@ -126,7 +188,7 @@ fn part_number(path: &std::path::Path) -> Option<u64> {
 }
 
 /// UTC `yyyy-mm-dd` of a Unix-millisecond time (Hinnant's civil-from-days).
-fn date_dir(ms: i64) -> String {
+pub fn date_dir(ms: i64) -> String {
     let z = ms.div_euclid(86_400_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -139,9 +201,45 @@ fn date_dir(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Unix-millisecond start of a `yyyy-mm-dd` UTC date (inverse of [`date_dir`]).
+pub fn date_start_ms(date: &str) -> Option<i64> {
+    let mut parts = date.splitn(3, '-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400_000)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::date_dir;
+    use super::{date_dir, date_start_ms};
+
+    #[test]
+    fn date_start_inverts_date_dir() {
+        for ms in [
+            0,
+            86_400_000,
+            1_700_000_000_000,
+            951_782_400_000,
+            -86_400_000,
+        ] {
+            let day = date_dir(ms);
+            assert_eq!(
+                date_start_ms(&day),
+                Some(ms.div_euclid(86_400_000) * 86_400_000)
+            );
+        }
+        assert_eq!(date_start_ms("nope"), None);
+    }
 
     #[test]
     fn formats_utc_dates() {
