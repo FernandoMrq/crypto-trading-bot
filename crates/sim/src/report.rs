@@ -20,8 +20,8 @@ use store::Store;
 
 use crate::holdout::{Holdout, HoldoutError, format_time_ms};
 use crate::{
-    Outcome, ReplayFeed, ReplayOptions, Report, RiskApprover, SimConfig, SimError,
-    risk_config_from_toml, run,
+    ApproveAll, Approver, Outcome, ReplayFeed, ReplayOptions, Report, RiskApprover, SimConfig,
+    SimError, risk_config_from_toml, run,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -33,6 +33,8 @@ const SWEEP_SLIPPAGES_BPS: [u32; 3] = [500, 1500, 3000];
 const KLINE_DECIMALS: u8 = 8;
 const DISCLAIMER: &str = "Result of replaying stored history through a cost model. \
 It is not a forecast and says nothing about future results.";
+const NO_RISK_LABEL: &str = "DIAGNOSTIC ONLY: the risk engine was replaced by ApproveAll. \
+Not a tradable result; it shows how a strategy ranks opportunities, not what could be bought.";
 const KLINE_LABEL: &str = "Engine sanity check on bar closes with a fixed cost per side. \
 Not a tradable result: the fill model prices AMM pairs, not an exchange.";
 
@@ -101,6 +103,10 @@ pub struct ReplayRequest<'a> {
     pub unlock_holdout: bool,
     pub sweep: bool,
     pub walk_forward: Option<WalkForward>,
+    /// Replace the risk engine with `ApproveAll`. Only to see how a strategy ranks
+    /// opportunities when the risk limits reject everything; the run says so everywhere
+    /// and is not a tradable result.
+    pub diagnostic_no_risk: bool,
     /// Where `runs/<id>/` and `holdout-access.log` go.
     pub runs_dir: &'a Path,
     /// Wall clock, for the holdout log only.
@@ -568,8 +574,13 @@ fn simulate(
     let mut build = (req.factory)(variant.slippage_bps).map_err(ReportError::Config)?;
     let mut sim_config = SimConfig::from_toml(req.sim_toml).map_err(ReportError::Config)?;
     sim_config.latency_blocks = variant.latency_blocks;
-    let mut approver =
-        RiskApprover::new(risk_config_from_toml(req.risk_toml).map_err(ReportError::Config)?);
+    let mut approver: Box<dyn Approver> = if req.diagnostic_no_risk {
+        Box::new(ApproveAll)
+    } else {
+        Box::new(RiskApprover::new(
+            risk_config_from_toml(req.risk_toml).map_err(ReportError::Config)?,
+        ))
+    };
     let inner = ReplayFeed::new(req.store, from_ms, to_ms - 1, ReplayOptions::default())
         .map_err(|e| ReportError::Sim(e.into()))?;
     let mut feed = Observer {
@@ -586,7 +597,7 @@ fn simulate(
     let report = run(
         &mut feed,
         build.strategy.as_mut(),
-        &mut approver,
+        approver.as_mut(),
         &sim_config,
         ContextConfig::default(),
     )?;
@@ -600,7 +611,7 @@ fn simulate(
         tally_klines(&report, &feed.closes, build.kline_cost_bps, &mut tally);
     }
     let open = feed.open_positions(&report);
-    let metrics = metrics_of(
+    let mut metrics = metrics_of(
         &tally,
         open,
         feed.gap_report(),
@@ -608,6 +619,10 @@ fn simulate(
         kline,
         (from_ms, to_ms),
     );
+    if req.diagnostic_no_risk {
+        metrics.kind = "diagnostic_no_risk";
+        metrics.label = NO_RISK_LABEL;
+    }
     Ok(Simulated {
         metrics,
         rows: tally.rows,
@@ -807,6 +822,7 @@ struct RunFile<'a> {
     seed: u64,
     latency_blocks: u64,
     holdout_unlocked: bool,
+    diagnostic_no_risk: bool,
     range: RangeOut,
     walk_forward: Option<WalkForwardOut>,
 }
@@ -876,8 +892,12 @@ pub fn replay(req: &ReplayRequest) -> Result<ReplaySummary, ReportError> {
     };
     let id = sha256_hex(
         format!(
-            "{name}|{strategy_hash}|{sim_sha}|{risk_sha}|{manifest_sha}|{}|{}|{}|{latency}|{mode}|{:?}",
-            req.from_ms, req.to_ms, req.seed, req.walk_forward
+            "{name}|{strategy_hash}|{sim_sha}|{risk_sha}|{manifest_sha}|{}|{}|{}|{latency}|{mode}|{:?}{}",
+            req.from_ms,
+            req.to_ms,
+            req.seed,
+            req.walk_forward,
+            if req.diagnostic_no_risk { "|no_risk" } else { "" }
         )
         .as_bytes(),
     );
@@ -972,6 +992,7 @@ pub fn replay(req: &ReplayRequest) -> Result<ReplaySummary, ReportError> {
             seed: req.seed,
             latency_blocks: latency,
             holdout_unlocked: req.unlock_holdout,
+            diagnostic_no_risk: req.diagnostic_no_risk,
             range: RangeOut::new(req.from_ms, req.to_ms),
             walk_forward: req.walk_forward.map(|w| WalkForwardOut {
                 window_days: w.window_days,

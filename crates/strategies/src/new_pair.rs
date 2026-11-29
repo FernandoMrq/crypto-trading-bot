@@ -8,14 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bot_core::{
-    Amount, Context, Event, OrderIntent, PairState, PositionBook, Side, Strategy, measured_tax_bps,
-    sell_evidence,
+    Amount, Context, EntryGate, Event, OrderIntent, PairState, PositionBook, Side, Strategy,
+    measured_tax_bps, sell_evidence,
 };
 
 use crate::exits::{ExitConfig, ExitInput};
 use crate::{
-    BUY_EVERY_NEW_PAIR, FILTERED_NEW_PAIR, Identity, OrderConfig, Oriented, config_hash,
-    min_receive, oriented,
+    BUY_EVERY_NEW_PAIR, FILTERED_NEW_PAIR, Identity, MODEL_SIGNAL, OrderConfig, Oriented,
+    config_hash, min_receive, oriented,
 };
 
 /// Evidence thresholds of `filtered_new_pair`; the sellability rule is the risk engine's.
@@ -43,6 +43,9 @@ pub struct NewPair {
     id: Identity,
     cfg: NewPairConfig,
     filters: Option<Filters>,
+    /// When set, the gate picks the entries (at its own decision points) instead of the
+    /// age window; sizing, protection and exits are the same.
+    gate: Option<Box<dyn EntryGate>>,
     tried: BTreeSet<String>,
     entry_quote: BTreeMap<String, Amount>,
     last_exit_ms: BTreeMap<String, i64>,
@@ -57,6 +60,16 @@ impl NewPair {
         Self::build(FILTERED_NEW_PAIR, cfg, Some(filters))
     }
 
+    /// `model_signal`: buys what `gate` signals, once per pair, and exits through the
+    /// shared rules. `min_age_ms` and `max_age_ms` of `cfg` are not used.
+    pub fn gated(cfg: NewPairConfig, gate: Box<dyn EntryGate>) -> Self {
+        let hash = config_hash(&(MODEL_SIGNAL, &cfg, gate.identity()));
+        let mut s = Self::build(MODEL_SIGNAL, cfg, None);
+        s.id.config_hash = hash;
+        s.gate = Some(gate);
+        s
+    }
+
     fn build(name: &'static str, cfg: NewPairConfig, filters: Option<Filters>) -> Self {
         Self {
             id: Identity {
@@ -66,6 +79,7 @@ impl NewPair {
             },
             cfg,
             filters,
+            gate: None,
             tried: BTreeSet::new(),
             entry_quote: BTreeMap::new(),
             last_exit_ms: BTreeMap::new(),
@@ -126,7 +140,34 @@ impl NewPair {
         out
     }
 
+    /// The pair as a buy sees it, or `None` when a buy is impossible now: stale pair, no
+    /// reserves against the quote token, or reserves older than `max_data_age_ms`.
+    fn buyable(&self, ctx: &Context, state: &PairState) -> Option<Oriented> {
+        let fresh = state
+            .reserves_cursor()
+            .is_some_and(|c| ctx.now_ms() - c.available_at_ms <= self.cfg.max_data_age_ms);
+        oriented(state, &self.cfg.order.quote_token).filter(|_| fresh && !state.is_stale())
+    }
+
+    fn buy(&self, state: &PairState, o: &Oriented, event: &Event, reason: String) -> OrderIntent {
+        let order = &self.cfg.order;
+        let (tax, _) = measured_tax_bps(state, &order.tax_method, order.unknown_tax_bps);
+        let spend = Amount(order.max_spend_wei);
+        let floor = min_receive(Side::Buy, spend, o, tax, order.slippage_bps);
+        self.id.intent(
+            Side::Buy,
+            (&state.pair().pair, &o.token),
+            reason,
+            event,
+            order.expiry_ms,
+            (spend, floor),
+        )
+    }
+
     fn entries(&mut self, ctx: &Context, book: &PositionBook, event: &Event) -> Vec<OrderIntent> {
+        if self.gate.is_some() {
+            return self.gated_entries(ctx, book, event);
+        }
         let now = ctx.now_ms();
         let mut out = Vec::new();
         for state in ctx.pairs() {
@@ -135,32 +176,46 @@ impl NewPair {
             if self.tried.contains(addr)
                 || book.is_involved(addr)
                 || !(self.cfg.min_age_ms..=self.cfg.max_age_ms).contains(&age)
-                || state.is_stale()
             {
                 continue;
             }
-            let fresh = state
-                .reserves_cursor()
-                .is_some_and(|c| now - c.available_at_ms <= self.cfg.max_data_age_ms);
-            let Some(o) = oriented(state, &self.cfg.order.quote_token).filter(|_| fresh) else {
+            let Some(o) = self.buyable(ctx, state) else {
                 continue;
             };
             if !self.passes_filters(ctx, state, &o) {
                 continue;
             }
             self.tried.insert(addr.clone());
-            let order = &self.cfg.order;
-            let (tax, _) = measured_tax_bps(state, &order.tax_method, order.unknown_tax_bps);
-            let spend = Amount(order.max_spend_wei);
-            let floor = min_receive(Side::Buy, spend, &o, tax, order.slippage_bps);
-            out.push(self.id.intent(
-                Side::Buy,
-                (addr, &o.token),
-                format!("new_pair age_ms={age}"),
-                event,
-                order.expiry_ms,
-                (spend, floor),
-            ));
+            out.push(self.buy(state, &o, event, format!("new_pair age_ms={age}")));
+        }
+        out
+    }
+
+    /// The gate's signals that can still be bought: a decision point where a buy is
+    /// impossible (no fresh reserves, pair stale) is consumed without an order, which is
+    /// how the training labels treat it (`no_fill`).
+    fn gated_entries(
+        &mut self,
+        ctx: &Context,
+        book: &PositionBook,
+        event: &Event,
+    ) -> Vec<OrderIntent> {
+        let Some(gate) = self.gate.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for signal in gate.entries(ctx, event) {
+            let Some(state) = ctx.pair(&signal.pair) else {
+                continue;
+            };
+            if self.tried.contains(&signal.pair) || book.is_involved(&signal.pair) {
+                continue;
+            }
+            let Some(o) = self.buyable(ctx, state) else {
+                continue;
+            };
+            self.tried.insert(signal.pair);
+            out.push(self.buy(state, &o, event, signal.reason));
         }
         out
     }

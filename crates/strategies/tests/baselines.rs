@@ -5,9 +5,9 @@ use std::path::Path;
 use std::process::Command;
 
 use bot_core::{
-    Amount, Context, ContextConfig, Cursor, Event, Kline, KlineSource, OrderIntent, Pair,
-    PairEvent, PairEventKind, PositionBook, Sellable, Side, Strategy, TokenSnapshot, after_tax,
-    amount_out,
+    Amount, Context, ContextConfig, Cursor, EntryGate, EntrySignal, Event, Kline, KlineSource,
+    OrderIntent, Pair, PairEvent, PairEventKind, PositionBook, Sellable, Side, Strategy,
+    TokenSnapshot, after_tax, amount_out,
 };
 use strategies::{
     ExitConfig, ExitInput, ExitReason, Filters, KlineMomentum, KlineMomentumConfig, NewPair,
@@ -637,5 +637,91 @@ fn strategies_depend_on_core_only() {
     assert!(
         closure("sim").contains("store") && closure("collect").contains("reqwest"),
         "the check must see store and network crates"
+    );
+}
+
+/// Signals `pair` on every tick at or after `from_ms`, whatever the strategy does with it.
+struct FakeGate {
+    pair: &'static str,
+    from_ms: i64,
+    tag: &'static str,
+}
+
+impl EntryGate for FakeGate {
+    fn identity(&self) -> String {
+        self.tag.into()
+    }
+
+    fn entries(&mut self, ctx: &Context, event: &Event) -> Vec<EntrySignal> {
+        let due = matches!(event, Event::Tick { .. }) && ctx.now_ms() >= self.from_ms;
+        due.then(|| EntrySignal {
+            pair: self.pair.into(),
+            reason: "gate says yes".into(),
+        })
+        .into_iter()
+        .collect()
+    }
+}
+
+fn gated(pair: &'static str, from_ms: i64, tag: &'static str) -> NewPair {
+    NewPair::gated(new_pair_config(), Box::new(FakeGate { pair, from_ms, tag }))
+}
+
+#[test]
+fn a_gated_strategy_buys_what_the_gate_signals_once_with_the_standard_order() {
+    let mut h = Harness::new(gated("p", T0 + 60 * SEC, "gate-a"));
+    let got = h.feed_all(pair_stream("p", WBNB));
+
+    // Signalled on three ticks; the reserves of the first are 55 s old, so it is bought on
+    // the second, once, and the third signal is ignored.
+    assert_eq!(got.len(), 1, "{got:?}");
+    let (at, i) = &got[0];
+    assert_eq!(*at, T0 + 120 * SEC);
+    assert_eq!((i.side, i.pair.as_str()), (Side::Buy, "p"));
+    assert_eq!(i.reason, "gate says yes");
+    assert_eq!(i.max_spend, Amount(BNB / 100));
+    assert_eq!(i.min_receive, expected_buy_floor(1000));
+    assert_eq!(
+        (i.strategy.as_str(), i.config_hash.as_str()),
+        ("model_signal", h.strategy.config_hash())
+    );
+}
+
+#[test]
+fn a_gated_strategy_ignores_the_age_window_and_signals_without_a_buy_possible() {
+    // Signalled at 3 s of age, outside the 2 to 10 minute window: still bought.
+    let mut h = Harness::new(gated("p", T0, "gate-a"));
+    let early = [
+        created("p", WBNB, T0),
+        sync("p", T0 + SEC, TOKENS, QUOTE),
+        tick(T0 + 3 * SEC),
+    ];
+    assert_eq!(h.feed_all(early).len(), 1);
+
+    // No reserves yet, stale reserves, an unknown pair, another quote token: nothing.
+    let mut h = Harness::new(gated("p", T0, "gate-a"));
+    let blocked = [
+        created("p", WBNB, T0),
+        tick(T0 + 3 * SEC),
+        sync("p", T0 + 4 * SEC, TOKENS, QUOTE),
+        tick(T0 + 60 * SEC),
+    ];
+    assert!(h.feed_all(blocked).is_empty());
+    let mut h = Harness::new(gated("p", T0, "gate-a"));
+    assert!(h.feed_all(pair_stream("usdt", "0xusdt")).is_empty());
+    let mut h = Harness::new(gated("p", T0, "gate-a"));
+    assert!(h.feed_all(pair_stream("p", "0xusdt")).is_empty());
+}
+
+#[test]
+fn a_gated_strategy_decides_the_same_way_every_time_and_hashes_its_gate() {
+    let run = || Harness::new(gated("p", T0, "gate-a")).feed_all(pair_stream("p", WBNB));
+    assert_eq!(run(), run());
+
+    let (a, b) = (gated("p", T0, "gate-a"), gated("p", T0, "gate-b"));
+    assert_ne!(a.config_hash(), b.config_hash());
+    assert_ne!(
+        a.config_hash(),
+        NewPair::buy_every(new_pair_config()).config_hash()
     );
 }

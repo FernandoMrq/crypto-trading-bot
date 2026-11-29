@@ -14,7 +14,9 @@ a return; a replay that shows no edge is a valid outcome.
 | Local immutable data store | implemented |
 | Binance kline, BSC pair and token snapshot collectors, `collect run` daemon, `data report` | implemented |
 | No-lookahead replay, cost model, risk engine, baselines, `replay` reports | implemented |
-| Numeric signal model, Laya advisor evaluation | [planned] |
+| Leakage-free features, labels and walk-forward folds (`dataset build`) | implemented |
+| Calibrated gradient-boosted signal model (`research/`), `model_signal` replay; no edge established yet (see `.docs/research/model-card.md`) | implemented |
+| Laya advisor evaluation | [planned] |
 | Paper trading, alerts, kill switch | [planned] |
 | Encrypted bot wallet and live trading behind a gate | [planned] |
 
@@ -74,13 +76,26 @@ cargo run --release -p cryptobot -- replay --strategy filtered_new_pair \
   --from 2026-11-24 --to 2026-11-28 --seed 1 --data-dir ~/.local/share/cryptobot
 ```
 
-- **Strategies**: `no_trade`, `buy_every_new_pair`, `filtered_new_pair`, `kline_momentum`; parameters in `config/strategies.toml`. `kline_momentum` is an engine check valued at bar closes with a fixed cost, not a tradable result.
+- **Strategies**: `no_trade`, `buy_every_new_pair`, `filtered_new_pair`, `model_signal` (needs `--model-dir`), `kline_momentum`; parameters in `config/strategies.toml`. `kline_momentum` is an engine check valued at bar closes with a fixed cost, not a tradable result.
 - **Range**: `--from` inclusive, `--to` exclusive; RFC 3339, `YYYY-MM-DD` or Unix milliseconds. `--latency N` overrides `config/sim.toml`.
 - **Files**: `run.json` (strategy, version, configuration and manifest hashes, git commit, seed), `trades.csv`, `equity.csv`, `metrics.json`. The same inputs give a byte-identical `metrics.json`.
 - **Headline** is the net result in BNB after gas, fees and tax, with open positions marked at zero unless the token has a `Yes` sellability snapshot. Gross result is shown separately. Every output describes history through a cost model, not future results.
 - `--sweep` reruns at latency 2, 4, 8, 20 blocks and slippage caps 500, 1500, 3000 bps (`sweep.csv`). `--walk-forward 30:7` replays consecutive test windows (`walk_forward.csv`); there is no random split.
 - **Holdout**: `config/holdout.toml` defines a final period (a far-future placeholder until enough data exists). A range touching it is refused unless `--unlock-holdout`, and each unlock is appended to `runs/holdout-access.log`.
 - A range with recorded gaps is flagged in `metrics.json` with the total gap time.
+
+## Signal model
+
+`research/` is a [uv](https://docs.astral.sh/uv/) project that trains the model from the files `cryptobot dataset build` writes; it never recomputes a feature and never runs inside the bot.
+
+```bash
+cryptobot dataset build --from 2026-11-23 --to 2026-11-30      # features, labels, folds
+cd research && uv run ruff check && uv run pytest
+uv run python train_gbt.py train --dataset <dataset dir> --out artifacts --seed 7
+cryptobot replay --strategy model_signal --from <t> --to <t> --model-dir research/artifacts/<id>/fold_1
+```
+
+`train` writes, per fold, `model.onnx` and `model.json` (dataset id, feature manifest hash, calibration, thresholds, seed, library versions) plus `report.json`; `artifacts/` is git-ignored. The Rust side (`crates/model`) uses pure-Rust `tract-onnx`, refuses a model built for another feature manifest, and gives no opinion (never a buy) on missing, non-finite or out-of-range inputs. `replay --diagnostic-no-risk` replaces the risk engine for a labelled, non-tradable ranking check.
 
 ## History
 

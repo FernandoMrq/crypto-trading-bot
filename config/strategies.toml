@@ -53,3 +53,16 @@ notional_wei = 10000000000000000
 # Per side, charged on each round trip by the report.
 cost_bps = 10
 expiry_ms = 30000
+
+# Entry rule of `model_signal` (plan 3): buys at a decision point (config/features.toml
+# ages) when the calibrated win probability and the expected value pass these thresholds.
+# The expected value is p * mean win + (1 - p) * mean non-win, both net of costs and
+# recorded in the model's model.json. Sizing, slippage and exits are `order` and `exits`
+# above; the risk engine still applies.
+[model_signal]
+min_probability = 0.5
+# BNB per buy that the expected value must exceed.
+min_expected_value_bnb = 0.0
+# A row missing any of these gets no opinion (never a buy); other missing features reach
+# the model as missing, exactly as in training.
+required_features = ["liquidity_bnb", "age_blocks"]

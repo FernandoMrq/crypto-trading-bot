@@ -14,24 +14,25 @@ todos:
   - id: labels-and-splits
     content: "Generate cost-aware labels after the horizon closes and chronological splits with an embargo"
     status: completed
+    commit: "302689d feat(dataset): add leakage-free features, labels, and temporal splits"
     executor: general-purpose
     model: sonnet
     effort: high
   - id: gbt-training
     content: "Train and calibrate the gradient-boosted model in the research project and export it"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
   - id: rust-inference-signal
     content: "Run the exported model in Rust with parity checks and compare it against the baselines"
-    status: pending
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
   - id: laya-evaluation
     content: "Measure zero-shot and fine-tuned Laya on the same temporal folds and decide whether it stays"
-    status: pending
+    status: in_progress
     executor: inline
   - id: laya-advisor-port
     content: "Wire the promoted Laya checkpoint into the bot as a bounded advisor (only if promoted)"

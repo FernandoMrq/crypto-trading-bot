@@ -24,6 +24,7 @@ pub const NO_TRADE: &str = "no_trade";
 pub const BUY_EVERY_NEW_PAIR: &str = "buy_every_new_pair";
 pub const FILTERED_NEW_PAIR: &str = "filtered_new_pair";
 pub const KLINE_MOMENTUM: &str = "kline_momentum";
+pub const MODEL_SIGNAL: &str = "model_signal";
 
 const BPS: u128 = 10_000;
 

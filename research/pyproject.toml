@@ -1,0 +1,30 @@
+[project]
+name = "cryptobot-research"
+version = "0.1.0"
+description = "Trains and calibrates the signal model from exported datasets; never runs inside the bot"
+requires-python = ">=3.12"
+dependencies = [
+    "onnxruntime>=1.20",
+    "lightgbm>=4.6",
+    "numpy>=2.0",
+    "onnx>=1.17",
+    "onnxmltools>=1.13",
+    "pyarrow>=18",
+    "scikit-learn>=1.6",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.uv]
+package = false

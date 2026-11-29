@@ -315,6 +315,7 @@ fn request<'a>(
         unlock_holdout: false,
         sweep: false,
         walk_forward: None,
+        diagnostic_no_risk: false,
         runs_dir,
         now_ms: D0 + 123_456,
     }

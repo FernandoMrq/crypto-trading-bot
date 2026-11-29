@@ -1,0 +1,24 @@
+[package]
+name = "model"
+description = "Runs the exported signal model: ONNX tree ensemble, calibration and the model_signal entry gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "model"
+
+[dependencies]
+bot-core = { path = "../core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+# Pure Rust ONNX runtime: `ort` downloads a prebuilt native library at build time.
+tract-onnx = "0.23.11"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -28,4 +28,4 @@ pub use risk::{
 pub use rows::{
     Gap, Kline, KlineSource, Pair, PairEvent, PairEventKind, Sellable, Table, TokenSnapshot,
 };
-pub use strategy::Strategy;
+pub use strategy::{EntryGate, EntrySignal, Strategy};

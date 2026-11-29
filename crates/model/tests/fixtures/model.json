@@ -1,0 +1,70 @@
+{
+  "calibration": {
+    "a": 1.9366608997597872,
+    "b": -0.0005051390224708901,
+    "kind": "platt"
+  },
+  "dataset_id": "fixture",
+  "feature_manifest_sha256": "fixture-manifest",
+  "features": [
+    "age_blocks",
+    "liquidity_bnb",
+    "f2",
+    "f3",
+    "f4",
+    "f5"
+  ],
+  "fold": 1,
+  "hyperparameters": {
+    "n_estimators": 25,
+    "num_leaves": 5
+  },
+  "input_range": {
+    "age_blocks": [
+      0.008989985100924969,
+      373.1561279296875
+    ],
+    "f2": [
+      -2.877190351486206,
+      3.033585548400879
+    ],
+    "f3": [
+      -3.148609161376953,
+      3.623567581176758
+    ],
+    "f4": [
+      -3.0544097423553467,
+      3.4260528087615967
+    ],
+    "f5": null,
+    "liquidity_bnb": [
+      -3.27447509765625,
+      3.2633512020111084
+    ]
+  },
+  "library_versions": {
+    "lightgbm": "4.7.0",
+    "numpy": "2.5.5",
+    "onnx": "1.23.2",
+    "onnxmltools": "1.16.0",
+    "onnxruntime": "1.32.0",
+    "python": "3.13.5",
+    "scikit-learn": "1.9.1"
+  },
+  "mean_nonwin_net_bnb": -0.008,
+  "mean_win_net_bnb": 0.003,
+  "model_id": "gbt-fixture-f1-c0fe8113",
+  "onnx_sha256": "c0fe8113108546b604207336e14c6a72ac4479582c1af165a2c1eef5dcdcb134",
+  "range_margin": 0.1,
+  "required_features": [
+    "age_blocks",
+    "liquidity_bnb"
+  ],
+  "schema_version": 1,
+  "seed": 11,
+  "thresholds": {
+    "min_expected_value_bnb": 0.0,
+    "min_probability": 0.5
+  },
+  "training_rows": 1000
+}

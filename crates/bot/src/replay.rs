@@ -4,22 +4,24 @@
 //! nothing, so this is where the file becomes configuration.
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use model::{ModelSignal, OnnxModel, Scorer, SignalConfig};
 use serde::Deserialize;
+use sim::dataset::{feature_manifest_sha256, feature_set_from_toml};
 use sim::holdout::parse_time_ms;
 use sim::labels::ProbeBuild;
 use sim::report::{ReplayRequest, StrategyBuild, WalkForward, replay};
 use store::Store;
 use strategies::{
     BUY_EVERY_NEW_PAIR, ExitConfig, FILTERED_NEW_PAIR, Filters, KLINE_MOMENTUM, KlineMomentum,
-    KlineMomentumConfig, NO_TRADE, NewPair, NewPairConfig, NoTrade, OrderConfig,
+    KlineMomentumConfig, MODEL_SIGNAL, NO_TRADE, NewPair, NewPairConfig, NoTrade, OrderConfig,
 };
 
 #[derive(clap::Args)]
 pub struct ReplayArgs {
-    /// no_trade, buy_every_new_pair, filtered_new_pair or kline_momentum
+    /// no_trade, buy_every_new_pair, filtered_new_pair, model_signal or kline_momentum
     #[arg(long)]
     strategy: String,
     /// Start of the range (inclusive): RFC 3339, YYYY-MM-DD or Unix milliseconds
@@ -46,9 +48,16 @@ pub struct ReplayArgs {
     /// Consecutive windows as <window_days>:<step_days>, reported per window
     #[arg(long)]
     walk_forward: Option<String>,
-    /// Folder with sim.toml, risk.toml, holdout.toml and strategies.toml
+    /// Folder with sim.toml, risk.toml, holdout.toml, strategies.toml and features.toml
     #[arg(long, default_value = "config")]
     config_dir: PathBuf,
+    /// model_signal only: folder with model.onnx and model.json (one fold's export)
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// DIAGNOSTIC ONLY: replace the risk engine with approve-all. Shows how a strategy
+    /// ranks opportunities when risk rejects everything; the result is not tradable.
+    #[arg(long)]
+    diagnostic_no_risk: bool,
     /// Where run folders are written
     #[arg(long, default_value = "runs")]
     runs_dir: PathBuf,
@@ -106,12 +115,21 @@ struct KlineSection {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ModelSignalSection {
+    min_probability: f64,
+    min_expected_value_bnb: f64,
+    required_features: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrategyConfigs {
     order: OrderSection,
     exits: ExitsSection,
     new_pair: NewPairSection,
     filtered_new_pair: FilteredSection,
     kline_momentum: KlineSection,
+    model_signal: ModelSignalSection,
 }
 
 impl StrategyConfigs {
@@ -123,7 +141,42 @@ impl StrategyConfigs {
         if c.order.expiry_ms <= 0 || c.kline_momentum.lookback == 0 {
             return Err("expiry_ms and lookback must be positive".into());
         }
+        if !(0.0..=1.0).contains(&c.model_signal.min_probability) {
+            return Err("model_signal min_probability must be within 0 and 1".into());
+        }
         Ok(c)
+    }
+
+    /// `model_signal`: the standard buy and exits, entered when the model at `model_dir`
+    /// says so. `features_toml` is the manifest the running code computes; a model trained
+    /// on another one is refused.
+    pub fn build_model_signal(
+        &self,
+        features_toml: &str,
+        model_dir: &Path,
+        slippage_bps: Option<u32>,
+    ) -> Result<StrategyBuild, String> {
+        let set = feature_set_from_toml(features_toml)?;
+        let model = OnnxModel::load(model_dir, &feature_manifest_sha256(set.manifest()))
+            .map_err(|e| e.to_string())?;
+        let m = &self.model_signal;
+        let scorer = Scorer::new(
+            model,
+            SignalConfig {
+                min_probability: m.min_probability,
+                min_expected_value_bnb: m.min_expected_value_bnb,
+                required_features: m.required_features.clone(),
+            },
+        )?;
+        let s = NewPair::gated(
+            self.new_pair_config(slippage_bps),
+            Box::new(ModelSignal::new(scorer, set)?),
+        );
+        Ok(StrategyBuild {
+            config_hash: s.config_hash().to_owned(),
+            strategy: Box::new(s),
+            kline_cost_bps: self.kline_momentum.cost_bps,
+        })
     }
 
     fn new_pair_config(&self, slippage_bps: Option<u32>) -> NewPairConfig {
@@ -252,7 +305,21 @@ pub fn run(args: ReplayArgs) -> Result<(), Box<dyn Error>> {
     };
     let store = Store::open(&root)?;
     let name = args.strategy.as_str();
-    let factory = |slippage: Option<u32>| configs.build(name, slippage);
+    let features_toml = if name == MODEL_SIGNAL {
+        read("features.toml")?
+    } else {
+        String::new()
+    };
+    let factory = |slippage: Option<u32>| {
+        if name != MODEL_SIGNAL {
+            return configs.build(name, slippage);
+        }
+        let dir = args
+            .model_dir
+            .as_deref()
+            .ok_or("model_signal needs --model-dir")?;
+        configs.build_model_signal(&features_toml, dir, slippage)
+    };
     let summary = replay(&ReplayRequest {
         store: &store,
         factory: &factory,
@@ -265,6 +332,7 @@ pub fn run(args: ReplayArgs) -> Result<(), Box<dyn Error>> {
         latency_blocks: args.latency,
         unlock_holdout: args.unlock_holdout,
         sweep: args.sweep,
+        diagnostic_no_risk: args.diagnostic_no_risk,
         walk_forward: args
             .walk_forward
             .as_deref()
@@ -378,5 +446,31 @@ mod tests {
         for bad in ["30", "0:7", "a:b", "30:0", ""] {
             assert!(parse_walk_forward(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn model_signal_refuses_a_model_trained_on_another_feature_manifest() {
+        let c =
+            StrategyConfigs::from_toml(include_str!("../../../config/strategies.toml")).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/fixtures");
+
+        let err = c
+            .build_model_signal(
+                include_str!("../../../config/features.toml"),
+                &fixture,
+                None,
+            )
+            .err()
+            .unwrap();
+
+        assert!(err.contains("feature manifest"), "{err}");
+    }
+
+    #[test]
+    fn model_signal_thresholds_outside_zero_to_one_are_rejected() {
+        let text = include_str!("../../../config/strategies.toml")
+            .replace("min_probability = 0.5", "min_probability = 1.5");
+
+        assert!(StrategyConfigs::from_toml(&text).is_err());
     }
 }
