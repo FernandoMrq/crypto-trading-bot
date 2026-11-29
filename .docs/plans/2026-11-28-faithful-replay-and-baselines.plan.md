@@ -7,19 +7,19 @@ execution: delegated
 todos:
   - id: point-in-time-feed
     content: "Define the event feed and strategy contracts so a decision can only see already-delivered events"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: opus
     effort: high
   - id: fill-and-cost-model
     content: "Model latency, AMM fills, taxes, gas, failed transactions, and unsellable tokens"
-    status: pending
+    status: completed
     executor: general-purpose
     model: opus
     effort: high
   - id: intent-and-risk
     content: "Add order intents and the fail-closed risk engine with a kill switch"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: sonnet
     effort: medium
@@ -347,3 +347,5 @@ Test flow; golden, determinism, and holdout tests.
 | Competing bots are not in the data as intent | Only their settled trades are recorded | Fills may still be optimistic | HYPOTHESIS | Worse-of-block pricing and latency sweep; plan 4 measures paper against real fills |
 | Too little new-token history at first | Plan 1 risk: forward collection | Reports on new pairs start with few weeks | CONFIRMED | Engine validated on Binance data; holdout is defined only when enough days exist |
 | Same-block ordering | Cannot be reproduced from logs | Block-zero entries cannot be simulated | CONFIRMED | Minimum entry is decision block plus latency |
+| Token tax is invisible in pair logs | A V2 pair measures input by balance delta, so its Swap amounts always match the constant product | Replay tax comes only from `simulate_v1` snapshots, else a pessimistic 10% per side | CONFIRMED | Snapshots for live pairs; `unknown_tax_bps` default |
+| Sell evidence can be faked | Router-mediated sells hide the real seller, so a creator selling via the router counts | Honeypots that let insiders sell may pass in replay | CONFIRMED | `min_sell_evidence = 3`; live buys also need a `Yes` snapshot (plan 4 gate) |

@@ -13,6 +13,7 @@ Rust rewrite of a BSC/PancakeSwap new-pair research and trading bot. Plans live 
 
 - Raw token amounts are integers (`bot_core::Amount`); `f64` only in reports and model features.
 - Every stored row has `available_at`; strategy code reads only through the point-in-time API.
+- Strategy code receives data only through `bot_core::Context`; `crates/strategies` (future) must not depend on `store`.
 - No secret (private key, keystore password, API token) in the repository, logs, errors, or chat.
 - Signing and broadcasting code lives only in `crates/live`, compiled only with the `live` feature.
 

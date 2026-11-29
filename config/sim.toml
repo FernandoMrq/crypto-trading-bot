@@ -1,0 +1,23 @@
+# Replay fill model. Values err against the bot.
+# An intent decided at block N executes at N + latency_blocks; 0 is rejected.
+latency_blocks = 4
+# Used only when no delivered event shows a block.
+block_ms = 450
+settle_grace_ms = 3000
+# 1 gwei, above the usual BSC price.
+gas_price_wei = 1000000000
+# Tax per side when no snapshot measured it.
+unknown_tax_bps = 1000
+tax_method = "simulate_v1"
+# 0.1 WBNB: a sell into less quote liquidity settles at zero.
+liquidity_floor_quote = 100000000000000000
+sell_evidence_window_blocks = 20
+# Router-mediated sells hide the real seller, so a creator selling through the
+# router still counts; requiring several sells lowers that risk without removing it.
+min_sell_evidence = 3
+
+# Fee-on-transfer swaps cost more than plain ones.
+[gas_units]
+buy = 300000
+sell = 350000
+approve = 60000

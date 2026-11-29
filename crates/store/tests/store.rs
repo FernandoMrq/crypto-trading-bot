@@ -77,6 +77,63 @@ proptest! {
             prop_assert_eq!(store.scan::<Kline>(until).unwrap(), expected);
         }
     }
+
+    #[test]
+    fn scan_range_returns_exactly_rows_in_the_half_open_range(
+        cursors in proptest::collection::vec((-5i64 * DAY..5 * DAY, 0u64..3), 0..24),
+        ranges in proptest::collection::vec(((-6i64 * DAY..6 * DAY, 0u64..4), (0i64..4 * DAY, 0u64..4)), 1..4),
+    ) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let rows: Vec<Kline> = cursors
+            .iter()
+            .enumerate()
+            .map(|(i, (a, s))| kline(i as i64, *a, *s))
+            .collect();
+        store.append(&rows).unwrap();
+        for ((from, fs), (len, us)) in ranges {
+            let after = Cursor::new(from, fs);
+            let until = Cursor::new(from + len, us);
+            let expected = sorted(
+                rows.iter()
+                    .filter(|r| r.cursor() > after && r.cursor() <= until)
+                    .cloned()
+                    .collect(),
+            );
+            prop_assert_eq!(store.scan_range::<Kline>(after, until).unwrap(), expected);
+        }
+    }
+}
+
+const DAY: i64 = 86_400_000;
+
+#[test]
+fn scan_range_reads_only_the_date_partitions_it_can_match() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let rows = [
+        kline(1, 10 * DAY - 1, 0),
+        kline(2, 10 * DAY, 0),
+        kline(3, 11 * DAY - 1, 0),
+        kline(4, 11 * DAY, 0),
+    ];
+    store.append(&rows).unwrap();
+    let klines = dir.path().join("tables/klines");
+    for day in ["1970-01-10", "1970-01-12"] {
+        let part = klines.join(day).join("part-0.parquet");
+        assert!(part.exists(), "{day}");
+        std::fs::write(part, b"not parquet").unwrap();
+    }
+
+    let got = store
+        .scan_range::<Kline>(Cursor::end_of(10 * DAY - 1), Cursor::end_of(11 * DAY - 1))
+        .unwrap();
+
+    assert_eq!(got, rows[1..3]);
+    assert!(
+        store.scan::<Kline>(Cursor::MAX).is_err(),
+        "corruption is visible to a full scan"
+    );
 }
 
 #[test]

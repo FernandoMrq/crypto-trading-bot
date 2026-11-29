@@ -1,0 +1,23 @@
+[package]
+name = "sim"
+description = "Point-in-time replay of the store and the strategy run loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "sim"
+
+[dependencies]
+bot-core = { path = "../core" }
+serde = { version = "1.0.229", features = ["derive"] }
+store = { path = "../store" }
+toml = "1.2.3"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tempfile = "3.27.0"

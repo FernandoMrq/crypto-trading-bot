@@ -126,11 +126,14 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn read_table<R: StoreRow>(&self) -> Result<Vec<R>> {
+    /// Reads the date partitions whose directory name passes `keep`.
+    pub(crate) fn read_days<R: StoreRow>(&self, keep: impl Fn(&str) -> bool) -> Result<Vec<R>> {
         let table_dir = self.root.join("tables").join(R::TABLE.as_str());
         let mut out = Vec::new();
         for day in subdirs(&table_dir)? {
-            read_parts(&day, &mut out)?;
+            if day.file_name().and_then(|n| n.to_str()).is_some_and(&keep) {
+                read_parts(&day, &mut out)?;
+            }
         }
         Ok(out)
     }

@@ -2,7 +2,12 @@
 
 use bot_core::Cursor;
 
+use crate::tables::date_dir;
 use crate::{Result, Store, StoreRow};
+
+/// `yyyy-mm-dd` names sort like dates only for four-digit years (0000-01-01 to 9999-12-31).
+const FIRST_4_DIGIT_MS: i64 = -62_167_219_200_000;
+const LAST_4_DIGIT_MS: i64 = 253_402_300_799_999;
 
 impl Store {
     /// Rows with `cursor <= until`, ordered by `(cursor, key)`.
@@ -15,10 +20,25 @@ impl Store {
         self.select(Some(from_exclusive), until)
     }
 
-    // shortcut: reads every part file of the table and filters in memory; prune by
-    // date directory or Parquet statistics once tables outgrow RAM.
+    /// Reads only the date partitions of `available_at` that can hold a match; a
+    /// bound outside the four-digit-year range leaves that side open.
     fn select<R: StoreRow>(&self, after: Option<Cursor>, until: Cursor) -> Result<Vec<R>> {
-        let mut rows = self.read_table::<R>()?;
+        let bound = |ms: i64| {
+            (FIRST_4_DIGIT_MS..=LAST_4_DIGIT_MS)
+                .contains(&ms)
+                .then(|| date_dir(ms))
+        };
+        // Nothing at `a.available_at_ms` is above `Cursor::end_of` of it.
+        let first = after.and_then(|a| {
+            bound(
+                a.available_at_ms
+                    .saturating_add(i64::from(a.seq == u64::MAX)),
+            )
+        });
+        let last = bound(until.available_at_ms);
+        let mut rows = self.read_days::<R>(|day| {
+            first.as_deref().is_none_or(|f| day >= f) && last.as_deref().is_none_or(|l| day <= l)
+        })?;
         rows.retain(|r| {
             let c = r.cursor();
             c <= until && after.is_none_or(|a| c > a)
