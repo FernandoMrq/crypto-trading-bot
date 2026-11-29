@@ -103,3 +103,33 @@ cryptobot wallet check [--keystore-dir P] [--password-file F]  # decrypts, verif
   session. Nothing in the bot asks for them there.
 - Before any signing, the address derived from the decrypted key must equal the keystore address;
   a mismatch refuses to start.
+
+# Runbook: live transaction path (feature `live`)
+
+Nothing in this repository sends a transaction by itself. `live::Executor` is the only code that
+broadcasts, and it refuses to start unless `config/live.toml` has `enabled = true` **and** a
+`gate_token` that matches the configuration (issued by the live gate, which also binds every cap:
+changing one invalidates the token). The shipped file has `enabled = false`.
+
+```bash
+cryptobot live status [--live-config config/live.toml] [--journal-dir D]   # config verdict, journal counts
+cryptobot live reconcile [--rpc-config config/rpc.toml] [--journal-dir D]  # reads the chain, never sends
+```
+
+- **Journal**: `~/.local/state/cryptobot/live/journal.jsonl` (append-only, `fsync` per record,
+  `0700` directory, one writer enforced by `journal.lock`). Never edit it; a damaged line before
+  the last one stops the bot.
+- **Restart**: run `reconcile` (the executor refuses new transactions while any entry is
+  unresolved). `prepared` entries close as `crashed_before_signing`; `signed` and `unknown`
+  entries are resolved from the receipt, from the wallet's transaction count (`replaced`), or
+  after intent expiry plus 2 minutes as `dropped`. Reconciliation never re-broadcasts.
+- **Stuck transaction** (`Stuck` in the reconcile report): `Executor::cancel` replaces it with a
+  zero-value self-transfer at the same nonce under `max_gas_price_wei`.
+- **Protected endpoints** (checked 2026-11-29 by documentation only, no transaction sent): free
+  BSC private-submission endpoints exist: 48 Club `https://rpc-bsc.48.club` and BlockRazor
+  `https://bsc.blockrazor.xyz` (no authentication). Neither was exercised; set `submission =
+  "private"` only after a supervised test on the fork. A failed private submission never falls
+  back to the public endpoint.
+- **Fork tests** (`anvil` is not installed here): start `anvil --fork-url <BSC RPC> --chain-id 56
+  --port 8545`, then `FORK_RPC_URL=http://127.0.0.1:8545 cargo test -p bot-live --test fork --
+  --ignored`. The test panics unless the URL host is `127.0.0.1` or `localhost`.

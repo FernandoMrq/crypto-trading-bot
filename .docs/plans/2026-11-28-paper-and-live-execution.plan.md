@@ -25,19 +25,19 @@ todos:
     effort: high
   - id: pancake-executor
     content: "Build, simulate, and send PancakeSwap V2 swaps with slippage, gas, and recipient limits"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: opus
     effort: high
   - id: nonce-and-reconciliation
     content: "Coordinate nonces and reconcile intents with receipts across crashes"
-    status: pending
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high
   - id: live-gate
     content: "Block live trading until evidence, caps, and operator sign-off are present"
-    status: pending
+    status: in_progress
     executor: inline
 ---
 

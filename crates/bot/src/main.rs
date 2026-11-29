@@ -1,4 +1,6 @@
 mod dataset;
+#[cfg(feature = "live")]
+mod live_cmd;
 mod paper;
 mod replay;
 mod report;
@@ -70,6 +72,12 @@ enum Command {
     Wallet {
         #[command(subcommand)]
         action: wallet::WalletAction,
+    },
+    /// Live trading support: configuration and journal status, reconciliation (never sends)
+    #[cfg(feature = "live")]
+    Live {
+        #[command(subcommand)]
+        action: live_cmd::LiveAction,
     },
 }
 
@@ -403,6 +411,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::PaperCompare(args) => paper::compare(args)?,
         #[cfg(feature = "live")]
         Command::Wallet { action } => wallet::run(action)?,
+        #[cfg(feature = "live")]
+        Command::Live { action } => match action {
+            live_cmd::LiveAction::Status(args) => live_cmd::status(&args)?,
+            live_cmd::LiveAction::Reconcile(args) => live_cmd::reconcile(args).await?,
+        },
     }
     Ok(())
 }

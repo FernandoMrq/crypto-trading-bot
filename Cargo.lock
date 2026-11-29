@@ -427,10 +427,13 @@ name = "bot-live"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "bot-core",
  "ctr",
+ "exec",
  "getrandom 0.4.3",
  "hex",
  "k256",
+ "reqwest",
  "rpassword",
  "rustix",
  "scrypt",
@@ -438,6 +441,8 @@ dependencies = [
  "serde_json",
  "sha3",
  "tempfile",
+ "tokio",
+ "toml",
  "zeroize",
 ]
 

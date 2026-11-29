@@ -104,11 +104,21 @@ impl Address {
         &self.0
     }
 
-    fn parse(s: &str) -> Result<Self, WalletError> {
+    pub const fn from_bytes(bytes: [u8; 20]) -> Self {
+        Self(bytes)
+    }
+
+    /// `0x` prefix optional; any case (the EIP-55 checksum is not enforced).
+    pub fn from_hex(s: &str) -> Result<Self, WalletError> {
         let mut out = [0u8; 20];
         hex::decode_to_slice(s.strip_prefix("0x").unwrap_or(s), &mut out)
             .map_err(|_| WalletError::Malformed("address"))?;
         Ok(Self(out))
+    }
+
+    /// Lowercase `0x...`, the form JSON-RPC calls use.
+    pub fn to_lower_hex(&self) -> String {
+        format!("0x{}", hex::encode(self.0))
     }
 }
 
@@ -221,10 +231,9 @@ impl fmt::Debug for SecretKey {
     }
 }
 
-/// A decrypted wallet whose address was verified against the keystore. Signing lands here in the
-/// executor slice; `Debug` shows the address only.
+/// A decrypted wallet whose address was verified against the keystore. It signs 32-byte digests and
+/// nothing else; `Debug` shows the address only.
 pub struct Wallet {
-    #[allow(dead_code)] // read by the signer added in the executor slice
     key: SecretKey,
     address: Address,
 }
@@ -232,6 +241,24 @@ pub struct Wallet {
 impl Wallet {
     pub fn address(&self) -> Address {
         self.address
+    }
+
+    /// Deterministic (RFC 6979), low-s ECDSA over `digest`: returns `r || s` and whether the
+    /// recovery id is odd. The signing key lives only for this call and zeroizes on drop.
+    pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<([u8; 64], bool), WalletError> {
+        let key = k256::ecdsa::SigningKey::from_slice(&*self.key.0)
+            .map_err(|_| WalletError::Malformed("private key"))?;
+        let (sig, recovery) = key.sign_prehash_recoverable(digest);
+        let mut rs = [0u8; 64];
+        rs.copy_from_slice(&sig.to_bytes());
+        Ok((rs, recovery.is_y_odd()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_key(bytes: [u8; 32]) -> Self {
+        let key = SecretKey(Zeroizing::new(bytes));
+        let address = key.address().unwrap_or(Address([0; 20]));
+        Self { key, address }
     }
 }
 
@@ -581,7 +608,7 @@ fn read_keystore(dir: &Path) -> Result<Keystore, WalletError> {
 /// The address recorded in the keystore, read without decrypting anything.
 pub fn stored_address(dir: &Path) -> Result<Address, WalletError> {
     let ks = read_keystore(dir)?;
-    Address::parse(
+    Address::from_hex(
         ks.address
             .as_deref()
             .ok_or(WalletError::Malformed("address missing"))?,
@@ -600,7 +627,7 @@ pub fn unlock(dir: &Path, password: &Password) -> Result<Wallet, WalletError> {
         other => other?,
     }
     let ks = read_keystore(dir)?;
-    let stored = Address::parse(
+    let stored = Address::from_hex(
         ks.address
             .as_deref()
             .ok_or(WalletError::Malformed("address missing"))?,

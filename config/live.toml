@@ -1,0 +1,28 @@
+# Live trading configuration. Nothing here can send by itself: sending also needs the gate
+# token the `live-gate` slice issues once its checklist (verdict, paper period, fill error,
+# kill-switch exercise, operator sign-off) holds. The token binds every value below, so changing
+# a cap invalidates it. Amounts are wei (1 BNB = 1000000000000000000).
+enabled = false
+gate_token = ""
+chain_id = 56
+# The funded bot wallet (`cryptobot wallet address`). Signing refuses unless the decrypted key
+# derives exactly this address.
+wallet_address = ""
+# "public" sends to the node used for reads. "private" is for a protected endpoint chosen by the
+# operator (free ones at the time of writing: https://rpc-bsc.48.club, https://bsc.blockrazor.xyz;
+# not verified by a live send). A failed private submission never falls back to public.
+submission = "public"
+# First-stage caps, proposals the operator confirms at the gate.
+# 0.01 BNB per buy.
+max_spend_per_trade_wei = 10000000000000000
+# Buys are refused while the wallet holds more than 0.1 BNB.
+max_wallet_balance_wei = 100000000000000000
+# 0.005 BNB must remain after a buy so an open position can always be sold.
+gas_reserve_wei = 5000000000000000
+# 5 gwei.
+max_gas_price_wei = 5000000000
+max_gas_limit = 500000
+swap_gas_limit = 350000
+approve_gas_limit = 70000
+# Minimum output is the expected output (after reserves and token tax) less this slippage.
+max_slippage_bps = 500
