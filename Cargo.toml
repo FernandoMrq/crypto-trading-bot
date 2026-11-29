@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/bot"]
+members = ["crates/core", "crates/bot", "crates/store"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,3 +13,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
+
+# Parquet encoding dominates test time; optimizing dependencies keeps debug builds usable.
+[profile.dev.package."*"]
+opt-level = 2

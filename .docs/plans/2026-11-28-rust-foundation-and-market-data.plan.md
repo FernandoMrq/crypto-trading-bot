@@ -9,15 +9,16 @@ todos:
     content: "Remove the .NET solution, create the Cargo workspace, and persist the architecture contract"
     status: completed
     executor: inline
+    commit: "79050cf feat: replace the .net solution with a rust workspace"
   - id: event-store
     content: "Add the immutable raw-segment store, normalized Parquet tables, and the point-in-time read API"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: high
   - id: binance-archive
     content: "Download and verify Binance public kline archives into the store"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: sonnet
     effort: medium

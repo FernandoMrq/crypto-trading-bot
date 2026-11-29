@@ -1,0 +1,149 @@
+//! Local immutable event store: checksummed raw segments, Parquet tables derived
+//! from them, and a point-in-time read path.
+
+mod codec;
+pub mod manifest;
+pub mod raw;
+pub mod scan;
+pub mod tables;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use bot_core::{Cursor, Gap, Kline, Pair, PairEvent, Table, TokenSnapshot};
+use sha2::{Digest, Sha256};
+
+pub use manifest::ManifestEntry;
+pub use raw::{SegmentId, SegmentMeta};
+pub use tables::StoreRow;
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+pub type NormalizeError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("manifest json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("arrow error: {0}")]
+    Arrow(#[from] arrow::error::ArrowError),
+    #[error("parquet error: {0}")]
+    Parquet(#[from] parquet::errors::ParquetError),
+    #[error("checksum mismatch for {path}: manifest {expected}, bytes {actual}")]
+    ChecksumMismatch {
+        path: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("segment {0} is not in the manifest")]
+    UnknownSegment(String),
+    #[error("invalid source or kind name: {0:?}")]
+    InvalidName(String),
+    #[error("unexpected table content: {0}")]
+    Schema(String),
+    #[error("normalizer failed: {0}")]
+    Normalize(NormalizeError),
+    #[error("neither CRYPTOBOT_DATA_DIR nor HOME is set")]
+    NoDataRoot,
+}
+
+/// Rows derived from one raw segment.
+#[derive(Debug, Default)]
+pub struct NormalizedRows {
+    pub klines: Vec<Kline>,
+    pub pairs: Vec<Pair>,
+    pub pair_events: Vec<PairEvent>,
+    pub token_snapshots: Vec<TokenSnapshot>,
+    pub gaps: Vec<Gap>,
+}
+
+/// Turns one raw segment into rows; the same bytes must always give the same rows.
+pub trait Normalizer {
+    fn normalize(
+        &self,
+        entry: &ManifestEntry,
+        bytes: &[u8],
+    ) -> std::result::Result<NormalizedRows, NormalizeError>;
+}
+
+pub struct Store {
+    root: PathBuf,
+    manifest: Mutex<Vec<ManifestEntry>>,
+    keys: Mutex<HashMap<Table, HashSet<String>>>,
+}
+
+impl Store {
+    /// `$CRYPTOBOT_DATA_DIR`, else `~/.local/share/cryptobot`.
+    pub fn default_root() -> Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("CRYPTOBOT_DATA_DIR") {
+            return Ok(PathBuf::from(dir));
+        }
+        let home = std::env::var_os("HOME").ok_or(StoreError::NoDataRoot)?;
+        Ok(PathBuf::from(home).join(".local/share/cryptobot"))
+    }
+
+    pub fn open(root: &Path) -> Result<Store> {
+        std::fs::create_dir_all(root)?;
+        Ok(Store {
+            root: root.to_path_buf(),
+            manifest: Mutex::new(manifest::load(root)?),
+            keys: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Drops every table and re-derives it from the raw segments, in manifest order.
+    /// Rows that exist only in tables (not in any segment) are lost.
+    pub fn rebuild(&self, normalizer: &dyn Normalizer) -> Result<()> {
+        {
+            let mut keys = lock(&self.keys);
+            let tables = self.root.join("tables");
+            if tables.exists() {
+                std::fs::remove_dir_all(&tables)?;
+                manifest::sync_dir(&self.root)?;
+            }
+            keys.clear();
+        }
+        for entry in self.segments() {
+            let bytes = self.read_raw(&entry.id())?;
+            let rows = normalizer
+                .normalize(&entry, &bytes)
+                .map_err(StoreError::Normalize)?;
+            self.append(&rows.klines)?;
+            self.append(&rows.pairs)?;
+            self.append(&rows.pair_events)?;
+            self.append(&rows.token_snapshots)?;
+            self.append(&rows.gaps)?;
+        }
+        Ok(())
+    }
+
+    /// SHA-256 over the sorted rows, not the file bytes, so it ignores part layout.
+    pub fn table_hash(&self, table: Table) -> Result<String> {
+        match table {
+            Table::Klines => self.hash_rows::<Kline>(),
+            Table::Pairs => self.hash_rows::<Pair>(),
+            Table::PairEvents => self.hash_rows::<PairEvent>(),
+            Table::TokenSnapshots => self.hash_rows::<TokenSnapshot>(),
+            Table::Gaps => self.hash_rows::<Gap>(),
+        }
+    }
+
+    fn hash_rows<R: StoreRow>(&self) -> Result<String> {
+        let mut hasher = Sha256::new();
+        for row in self.scan::<R>(Cursor::MAX)? {
+            // Derived Debug prints every field, so it is a complete canonical form.
+            hasher.update(format!("{row:?}\n"));
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}

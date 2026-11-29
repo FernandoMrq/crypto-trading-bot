@@ -1,0 +1,27 @@
+[package]
+name = "store"
+description = "Local immutable event store: raw segments, Parquet tables, point-in-time reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "store"
+
+[dependencies]
+arrow = { version = "60.2.0", default-features = false }
+bot-core = { path = "../core" }
+hex = "0.4.3"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+thiserror = "2.0.21"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
