@@ -307,9 +307,37 @@ fn involved_token<'a>(book: &'a PositionBook, pair: &str) -> Option<&'a str> {
     })
 }
 
+/// Settles an order and records its realized result in the book: sell proceeds minus the
+/// cost leaving the position (sold or written off), minus gas.
+pub(crate) fn settle(
+    order: PendingOrder,
+    prices: Option<(Reserves, Reserves)>,
+    market: &Market,
+    book: &mut PositionBook,
+    cfg: &SimConfig,
+    cursor: Cursor,
+) -> Result<Fill, AmountError> {
+    let cost_of = |b: &PositionBook, pair: &str| b.position(pair).map_or(0, |p| p.cost.0);
+    let before = cost_of(book, &order.intent.pair);
+    let fill = settle_order(order, prices, market, book, cfg, cursor)?;
+    let (proceeds, closed) = match fill.intent.side {
+        Side::Sell => (
+            fill.amount_out.0,
+            before.saturating_sub(cost_of(book, &fill.intent.pair)),
+        ),
+        Side::Buy => (0, 0),
+    };
+    let pnl = i128::try_from(proceeds)
+        .unwrap_or(i128::MAX)
+        .saturating_sub(i128::try_from(closed).unwrap_or(i128::MAX))
+        .saturating_sub(i128::try_from(fill.gas_wei.0).unwrap_or(i128::MAX));
+    book.record_realized(cursor.available_at_ms, pnl);
+    Ok(fill)
+}
+
 /// Settles one order whose execution block reserves were captured as `prices`, updating
 /// `book`. `cursor` is the event at which the result becomes known.
-pub(crate) fn settle(
+fn settle_order(
     order: PendingOrder,
     prices: Option<(Reserves, Reserves)>,
     market: &Market,

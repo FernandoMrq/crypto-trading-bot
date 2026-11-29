@@ -35,9 +35,26 @@ pub struct PositionBook {
     pending: Vec<PendingOrder>,
     approved: BTreeSet<String>,
     next_id: u64,
+    /// `(delivered at ms, signed wei)` per settled order, in delivery order.
+    realized: Vec<(i64, i128)>,
 }
 
 impl PositionBook {
+    /// Sum of realized profit and loss of orders settled at or after `from_ms`:
+    /// sell proceeds minus the cost of what was sold or written off, minus gas.
+    pub fn realized_since(&self, from_ms: i64) -> i128 {
+        self.realized
+            .iter()
+            .filter(|(at, _)| *at >= from_ms)
+            .map(|(_, pnl)| pnl)
+            .sum()
+    }
+
+    /// Records one settled order's result; executor only.
+    pub fn record_realized(&mut self, at_ms: i64, pnl_wei: i128) {
+        self.realized.push((at_ms, pnl_wei));
+    }
+
     /// Open position on a pair, keyed by pair address.
     pub fn position(&self, pair: &str) -> Option<&Position> {
         self.positions.get(pair)

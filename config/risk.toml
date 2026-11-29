@@ -1,0 +1,26 @@
+# Risk limits, sized for 0.01 BNB trades. Every limit is inclusive: a value exactly at
+# the limit passes, one unit over fails (minimums: exactly at passes, one under fails).
+# Amounts are wei (1 BNB = 1000000000000000000).
+rule_version = "risk-2026-11-29"
+# 0.01 BNB per buy.
+max_spend_per_trade_wei = 10000000000000000
+max_open_positions = 5
+# 0.02 BNB cost per token across open positions, pending buys and this intent.
+max_exposure_per_token_wei = 20000000000000000
+# 0.05 BNB realized loss in one UTC day locks buys until the next UTC day.
+daily_loss_limit_wei = 50000000000000000
+# Age of the pair's latest Sync relative to the decision time.
+max_data_age_ms = 15000
+# 2 BNB of quote reserve.
+min_quote_liquidity_wei = 2000000000000000000
+# Worst of buy and sell tax. Below the unknown default on purpose: a token whose tax
+# was never measured is rejected.
+max_tax_bps = 500
+# Same value as sim.toml `unknown_tax_bps` and `tax_method`; keep them in step.
+unknown_tax_bps = 1000
+tax_method = "simulate_v1"
+# Sells by other addresses required when no snapshot says sellable = yes. Router-mediated
+# sells hide the real seller, so this is weak evidence; live trading requires a yes snapshot.
+min_observed_sells = 3
+# An intent must expire within this long of the decision, and not already be expired.
+intent_expiry_max_ms = 60000

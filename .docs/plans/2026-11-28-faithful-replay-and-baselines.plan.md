@@ -19,13 +19,13 @@ todos:
     effort: high
   - id: intent-and-risk
     content: "Add order intents and the fail-closed risk engine with a kill switch"
-    status: in_progress
+    status: completed
     executor: general-purpose
     model: sonnet
     effort: medium
   - id: baseline-strategies
     content: "Implement rule-based baselines for new pairs and a kline momentum check"
-    status: pending
+    status: in_progress
     executor: general-purpose
     model: sonnet
     effort: medium

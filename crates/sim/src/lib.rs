@@ -3,18 +3,20 @@
 mod costs;
 mod fill;
 mod replay_feed;
+mod risk_approver;
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use bot_core::{
     AmountError, Context, ContextConfig, Cursor, EventFeed, FeedError, OrderIntent, PositionBook,
-    Side, Strategy,
+    RiskDecision, Side, Strategy,
 };
 
 pub use costs::{GasOp, GasUnits, SimConfig, after_tax, amount_out};
 pub use fill::{Fill, Outcome};
 pub use replay_feed::{ReplayFeed, ReplayOptions};
+pub use risk_approver::{RiskApprover, risk_config_from_toml};
 
 use fill::{Market, settle};
 
@@ -34,9 +36,14 @@ pub trait Approver {
         book: &PositionBook,
         intent: &OrderIntent,
     ) -> Result<(), String>;
+
+    /// Decisions recorded since the last call, for the run `Report`.
+    fn take_decisions(&mut self) -> Vec<(Cursor, RiskDecision)> {
+        Vec::new()
+    }
 }
 
-/// Placeholder until the risk engine exists: approves everything.
+/// Approves everything: for tests of the simulator itself, never for a real run.
 pub struct ApproveAll;
 
 impl Approver for ApproveAll {
@@ -50,6 +57,8 @@ pub struct Report {
     pub decisions: Vec<Decision>,
     /// Settlements and rejections, in delivery order.
     pub fills: Vec<Fill>,
+    /// Every risk decision with the cursor it was made at; empty for `ApproveAll`.
+    pub risk_decisions: Vec<(Cursor, RiskDecision)>,
     /// Positions and still-pending orders when the feed ended.
     pub book: PositionBook,
 }
@@ -183,6 +192,7 @@ pub fn run(
     Ok(Report {
         decisions,
         fills,
+        risk_decisions: approver.take_decisions(),
         book,
     })
 }

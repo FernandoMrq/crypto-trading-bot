@@ -7,6 +7,7 @@ pub mod cursor;
 pub mod event;
 pub mod feed;
 pub mod intent;
+pub mod risk;
 pub mod rows;
 pub mod strategy;
 
@@ -17,6 +18,7 @@ pub use cursor::Cursor;
 pub use event::Event;
 pub use feed::{EventFeed, FeedError};
 pub use intent::{OrderIntent, Side};
+pub use risk::{Check, RejectReason, RiskConfig, RiskDecision, RiskEngine, RiskState};
 pub use rows::{
     Gap, Kline, KlineSource, Pair, PairEvent, PairEventKind, Sellable, Table, TokenSnapshot,
 };
