@@ -57,6 +57,8 @@ pub struct SnapshotConfig {
     pub snapshot_offsets_min: Vec<u64>,
     pub snapshot_every_min: u64,
     pub snapshot_max_lag_s: u64,
+    /// Seconds between the simulated buy and the delayed sell check.
+    pub delayed_sell_delay_s: u64,
 }
 
 impl Default for SnapshotConfig {
@@ -66,15 +68,20 @@ impl Default for SnapshotConfig {
             snapshot_offsets_min: vec![1, 4, 14, 59],
             snapshot_every_min: 360,
             snapshot_max_lag_s: 120,
+            delayed_sell_delay_s: 300,
         }
     }
 }
 
 impl SnapshotConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.sim_spend_wei == 0 || self.snapshot_every_min == 0 || self.snapshot_max_lag_s == 0 {
+        if self.sim_spend_wei == 0
+            || self.snapshot_every_min == 0
+            || self.snapshot_max_lag_s == 0
+            || self.delayed_sell_delay_s == 0
+        {
             return Err(CollectError::Config(
-                "sim_spend_wei, snapshot_every_min and snapshot_max_lag_s must be positive".into(),
+                "sim_spend_wei, snapshot_every_min, snapshot_max_lag_s and delayed_sell_delay_s must be positive".into(),
             ));
         }
         Ok(())
@@ -271,6 +278,9 @@ pub struct SnapshotDoc {
     pub token0: String,
     pub captured_at_us: i64,
     pub sim_spend_wei: u64,
+    /// Missing in older documents; zero keeps their immediate-only verdict.
+    #[serde(default)]
+    pub delayed_sell_delay_s: u64,
     pub creator: Option<String>,
     pub exchanges: Vec<Exchange>,
 }
@@ -294,11 +304,9 @@ struct SimCall {
     ret: Vec<u8>,
 }
 
-/// `None` when the response is not a simulated block with exactly `want` calls.
-fn sim_calls(result: &Value, want: usize) -> Option<(Option<u64>, Vec<SimCall>)> {
-    let block = result.as_array()?.first()?;
+fn block_calls(block: &Value, want: usize) -> Option<Vec<SimCall>> {
     let calls = block["calls"].as_array().filter(|c| c.len() == want)?;
-    let parsed = calls
+    calls
         .iter()
         .map(|c| {
             Some(SimCall {
@@ -310,8 +318,23 @@ fn sim_calls(result: &Value, want: usize) -> Option<(Option<u64>, Vec<SimCall>)>
                 ret: ret_bytes(&c["returnData"]).unwrap_or_default(),
             })
         })
-        .collect::<Option<Vec<_>>>()?;
-    Some((parse_quantity(&block["number"]), parsed))
+        .collect()
+}
+
+/// `None` when the response is not a simulated block with exactly `want` calls.
+fn sim_calls(result: &Value, want: usize) -> Option<(Option<u64>, Vec<SimCall>)> {
+    let block = result.as_array()?.first()?;
+    Some((parse_quantity(&block["number"]), block_calls(block, want)?))
+}
+
+/// Two simulated blocks: `[buy, approve]`, then `[quote_sell, sell, balance]`.
+fn delayed_calls(result: &Value) -> Option<(Vec<SimCall>, Vec<SimCall>)> {
+    let blocks = result.as_array().filter(|b| b.len() == 2)?;
+    Some((block_calls(&blocks[0], 2)?, block_calls(&blocks[1], 3)?))
+}
+
+fn sim_timestamp(result: &Value) -> Option<u64> {
+    parse_quantity(&result.as_array()?.first()?["timestamp"])
 }
 
 enum Round1 {
@@ -430,7 +453,50 @@ fn judge(doc: &SnapshotDoc) -> Verdict {
         .then(|| decode_last_amount(&c[3].ret))
         .flatten()
         .and_then(|quoted| loss_bps(&quoted, &actual));
+    apply_delayed_sell(doc, &mut v);
     v
+}
+
+/// Applies the delayed-sell check after an immediate round-trip that passed. An endpoint
+/// that cannot run the override leaves the immediate verdict and says so; a delayed revert
+/// vetoes sellability and a higher delayed tax becomes the worst sell tax.
+fn apply_delayed_sell(doc: &SnapshotDoc, v: &mut Verdict) {
+    if doc.delayed_sell_delay_s == 0 && doc.last("sim_delayed_sell").is_none() {
+        return;
+    }
+    let Some(ex) = doc.last("sim_delayed_sell") else {
+        return;
+    };
+    let Some((setup, sell)) = ex.result.as_ref().and_then(delayed_calls) else {
+        v.detail = "delayed sell unsupported".into();
+        return;
+    };
+    if !setup[0].ok {
+        v.detail = "delayed sell unsupported".into();
+        return;
+    }
+    if !setup[1].ok || !sell[1].ok {
+        v.sellable = Sellable::No;
+        v.detail = "delayed sell reverted".into();
+        return;
+    }
+    let Some(actual) = decode_uint(&sell[2].ret) else {
+        v.detail = "delayed sell unsupported".into();
+        return;
+    };
+    if actual.iter().all(|&b| b == 0) {
+        v.sellable = Sellable::No;
+        v.sell_tax_bps = Some(10_000);
+        v.detail = "delayed sell returned no BNB".into();
+        return;
+    }
+    let quoted = sell[0]
+        .ok
+        .then(|| decode_last_amount(&sell[0].ret))
+        .flatten();
+    if let Some(tax) = quoted.as_ref().and_then(|q| loss_bps(q, &actual)) {
+        v.sell_tax_bps = Some(v.sell_tax_bps.map_or(tax, |cur| cur.max(tax)));
+    }
 }
 
 /// Derives the row from the raw document; the same document always gives the same row.
@@ -949,10 +1015,62 @@ impl<'a, H: HttpPost> Snapshotter<'a, H> {
             let Some(r2) = self.simulate(&url, "sim_sell", params, out).await else {
                 continue;
             };
-            if sim_calls(&r2, 6).is_some() {
-                return;
+            let Some((_, calls)) = sim_calls(&r2, 6) else {
+                continue;
+            };
+            let immediate_ok = calls[0].ok
+                && calls[1].ok
+                && decode_uint(&calls[1].ret) == Some(received)
+                && calls[2].ok
+                && calls[4].ok
+                && decode_uint(&calls[5].ret).is_some_and(|b| b.iter().any(|x| *x != 0));
+            if immediate_ok {
+                self.delayed_sell(&url, token, received, &tag, spend, &r1, out)
+                    .await;
             }
+            return;
         }
+    }
+
+    /// After a passing immediate round trip, buys in one simulated block and sells in the
+    /// next one with its timestamp moved forward by `delayed_sell_delay_s`.
+    #[allow(clippy::too_many_arguments)]
+    async fn delayed_sell(
+        &mut self,
+        url: &str,
+        token: &str,
+        received: [u8; 32],
+        tag: &str,
+        spend: u128,
+        r1: &Value,
+        out: &mut Vec<Exchange>,
+    ) {
+        let Some(ts) = sim_timestamp(r1) else {
+            out.push(Exchange {
+                endpoint: url.to_owned(),
+                label: "sim_delayed_sell".into(),
+                request: json!(null),
+                result: None,
+                error: Some("simulated block has no timestamp".into()),
+            });
+            return;
+        };
+        let approve = call(
+            token,
+            call_data(
+                SEL_APPROVE,
+                &[Arg::Word(addr_word(ROUTER)), Arg::Word(received)],
+            ),
+        );
+        let setup = [buy(token, spend), approve];
+        let sell_calls = [
+            quote_sell(token, received),
+            sell(token, received),
+            balance_of(WBNB, FAKE_TRADER),
+        ];
+        let time = ts.saturating_add(self.cfg.delayed_sell_delay_s);
+        let params = sim_params_delayed(&setup, &sell_calls, tag, spend, time);
+        self.simulate(url, "sim_delayed_sell", params, out).await;
     }
 
     /// Takes one snapshot of `pair` (WBNB side), writes its raw segment and row. A snapshot
@@ -971,6 +1089,7 @@ impl<'a, H: HttpPost> Snapshotter<'a, H> {
             token0: pair.token0.clone(),
             captured_at_us: 0,
             sim_spend_wei: self.cfg.sim_spend_wei,
+            delayed_sell_delay_s: self.cfg.delayed_sell_delay_s,
             creator: self.creators.get(&pair.pair).cloned(),
             exchanges: Vec::new(),
         };
@@ -1147,6 +1266,20 @@ fn sim_params(calls: &[Value], tag: &str, spend: u128) -> Value {
     json!([{"blockStateCalls": [{"stateOverrides": overrides, "calls": calls}]}, tag])
 }
 
+fn sim_params_delayed(setup: &[Value], sell: &[Value], tag: &str, spend: u128, time: u64) -> Value {
+    let mut overrides = Map::new();
+    overrides.insert(
+        FAKE_TRADER.into(),
+        json!({"balance": format!("{:#x}", BNB + spend)}),
+    );
+    json!([{
+        "blockStateCalls": [
+            {"stateOverrides": overrides, "calls": setup},
+            {"blockOverrides": {"time": format!("{time:#x}")}, "calls": sell},
+        ]
+    }, tag])
+}
+
 // ---------------------------------------------------------------- run loop
 
 fn now_ms() -> i64 {
@@ -1168,7 +1301,16 @@ pub async fn run_snapshots<H: HttpPost>(
     }
     let mut tracker = Tracker::new(Schedule::new(&cfg.snapshots, cfg.track_hours));
     let mut last_taken: HashMap<String, i64> = HashMap::new();
-    for row in store.scan::<TokenSnapshot>(Cursor::MAX)? {
+    // Only snapshots taken within the lag window can change which slot is still due;
+    // older rows are skipped as passed anyway. Reading only those date partitions keeps
+    // startup from scanning the whole snapshot table (tens of GB and millions of parts)
+    // synchronously, which used to block the collector beside it for many minutes.
+    let now = now_ms();
+    let lag_ms = i64::try_from(cfg.snapshots.snapshot_max_lag_s)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    let cutoff = now.saturating_sub(lag_ms.saturating_add(60_000));
+    for row in store.scan_range::<TokenSnapshot>(Cursor::end_of(cutoff), Cursor::MAX)? {
         if let Some(c) = &row.creator {
             snap.remember_creator(&row.pair, c);
         }
@@ -1176,12 +1318,13 @@ pub async fn run_snapshots<H: HttpPost>(
         *t = (*t).max(row.available_at_ms);
     }
     let window_ms = cfg.track_hours as i64 * 3_600_000;
-    for pair in store.scan::<Pair>(Cursor::MAX)? {
-        if (pair.token0 == WBNB || pair.token1 == WBNB)
-            && pair.event_time_ms + window_ms >= now_ms()
-        {
+    // Only tracked pairs from the creation window can be scheduled. Bounding this scan as
+    // well keeps startup from reading every historical pair partition.
+    let window_start = now.saturating_sub(window_ms).saturating_sub(1000);
+    for pair in store.scan_range::<Pair>(Cursor::end_of(window_start), Cursor::MAX)? {
+        if (pair.token0 == WBNB || pair.token1 == WBNB) && pair.event_time_ms + window_ms >= now {
             let taken = last_taken.get(&pair.pair).copied();
-            tracker.register(pair, taken, now_ms());
+            tracker.register(pair, taken, now);
         }
     }
     let mut summary = SnapshotSummary::default();
@@ -1210,4 +1353,154 @@ pub async fn run_snapshots<H: HttpPost>(
     summary.dropped_lag = tracker.dropped_lag;
     summary.requests = snap.requests;
     Ok(summary)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const SPEND: u128 = 10_000_000_000_000_000;
+    const EXPECTED: u128 = 1_000_000_000_000;
+    const QUOTE: u128 = 9_000_000_000_000_000;
+
+    fn word(n: u128) -> String {
+        format!("0x{}", hex::encode(uint_word(n)))
+    }
+
+    fn amounts(a: u128, b: u128) -> String {
+        format!(
+            "0x{}{}{}{}",
+            hex::encode(uint_word(32)),
+            hex::encode(uint_word(2)),
+            hex::encode(uint_word(a)),
+            hex::encode(uint_word(b))
+        )
+    }
+
+    fn call(ok: bool, ret: &str) -> Value {
+        json!({"status": if ok {"0x1"} else {"0x0"}, "returnData": ret})
+    }
+
+    fn block(number: &str, timestamp: &str, calls: Vec<Value>) -> Value {
+        json!({"number": number, "timestamp": timestamp, "calls": calls})
+    }
+
+    fn verdict_doc(delayed: Option<Vec<Value>>) -> SnapshotDoc {
+        let received = EXPECTED * 95 / 100;
+        let actual = QUOTE * 90 / 100;
+        let buy = Value::Array(vec![block(
+            "0x65",
+            "0x6b29723b",
+            vec![
+                call(true, &amounts(SPEND, EXPECTED)),
+                call(true, "0x"),
+                call(true, &word(received)),
+            ],
+        )]);
+        let sell = Value::Array(vec![block(
+            "0x65",
+            "0x6b29723b",
+            vec![
+                call(true, "0x"),
+                call(true, &word(received)),
+                call(true, "0x"),
+                call(true, &amounts(received, QUOTE)),
+                call(true, "0x"),
+                call(true, &word(actual)),
+            ],
+        )]);
+        let mut exchanges = vec![
+            Exchange {
+                endpoint: "https://s.test".into(),
+                label: "sim_buy".into(),
+                request: json!(null),
+                result: Some(buy),
+                error: None,
+            },
+            Exchange {
+                endpoint: "https://s.test".into(),
+                label: "sim_sell".into(),
+                request: json!(null),
+                result: Some(sell),
+                error: None,
+            },
+        ];
+        if let Some(blocks) = delayed {
+            exchanges.push(Exchange {
+                endpoint: "https://s.test".into(),
+                label: "sim_delayed_sell".into(),
+                request: json!(null),
+                result: Some(Value::Array(blocks)),
+                error: None,
+            });
+        }
+        SnapshotDoc {
+            token: "0x1111111111111111111111111111111111111111".into(),
+            pair: "0x2222222222222222222222222222222222222222".into(),
+            token0: "0x1111111111111111111111111111111111111111".into(),
+            captured_at_us: 0,
+            sim_spend_wei: SPEND as u64,
+            delayed_sell_delay_s: 300,
+            creator: None,
+            exchanges,
+        }
+    }
+
+    fn delayed_blocks(sell_ok: bool) -> Vec<Value> {
+        let received = EXPECTED * 95 / 100;
+        let actual = QUOTE * 90 / 100;
+        vec![
+            block(
+                "0x65",
+                "0x6b29723b",
+                vec![call(true, "0x"), call(true, "0x")],
+            ),
+            block(
+                "0x66",
+                "0x6b297e67",
+                vec![
+                    call(true, &amounts(received, QUOTE)),
+                    call(sell_ok, "0x"),
+                    call(true, &word(actual)),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn delayed_revert_and_unsupported_details_are_honest() {
+        let reverted = judge(&verdict_doc(Some(delayed_blocks(false))));
+        assert_eq!(reverted.sellable, Sellable::No);
+        assert_eq!(reverted.detail, "delayed sell reverted");
+
+        let mut doc = verdict_doc(None);
+        doc.exchanges.push(Exchange {
+            endpoint: "https://s.test".into(),
+            label: "sim_delayed_sell".into(),
+            request: json!(null),
+            result: None,
+            error: Some("blockOverrides are not supported".into()),
+        });
+        let unsupported = judge(&doc);
+        assert_eq!(unsupported.sellable, Sellable::Yes);
+        assert_eq!(unsupported.detail, "delayed sell unsupported");
+        assert_eq!(unsupported.sell_tax_bps, Some(1000));
+
+        let normal = judge(&verdict_doc(Some(delayed_blocks(true))));
+        assert_eq!(normal.sellable, Sellable::Yes);
+        assert_eq!(normal.detail, "");
+        assert_eq!(normal.sell_tax_bps, Some(1000));
+
+        // A legacy raw document has no delayed-sell field or exchange.
+        let old = serde_json::to_value(verdict_doc(None)).unwrap();
+        let mut old = old;
+        old.as_object_mut().unwrap().remove("delayed_sell_delay_s");
+        let old: SnapshotDoc = serde_json::from_value(old).unwrap();
+        assert_eq!(old.delayed_sell_delay_s, 0);
+        let legacy = judge(&old);
+        assert_eq!(legacy.sellable, Sellable::Yes);
+        assert_eq!(legacy.detail, "");
+        assert_eq!(legacy.sell_tax_bps, Some(1000));
+    }
 }

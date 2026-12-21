@@ -58,6 +58,7 @@ struct Behavior {
     chain_id: &'static str,
     logs_fail: bool,
     empty: bool,
+    no_canary: bool,
     topic_only: bool,
     reverse: bool,
     max_range: Option<u64>,
@@ -71,6 +72,7 @@ impl Default for Behavior {
             chain_id: "0x38",
             logs_fail: false,
             empty: false,
+            no_canary: false,
             topic_only: true,
             reverse: false,
             max_range: None,
@@ -194,12 +196,14 @@ impl Net {
             .filter(|l| (from..=to).contains(&block_of(l)) && wanted(l))
             .cloned()
             .collect();
-        out.extend(
-            (from..=to)
-                .filter(|n| n % 2 == 0)
-                .map(Net::canary_log)
-                .filter(wanted),
-        );
+        if !b.no_canary {
+            out.extend(
+                (from..=to)
+                    .filter(|n| n % 2 == 0)
+                    .map(Net::canary_log)
+                    .filter(wanted),
+            );
+        }
         if b.reverse {
             out.reverse();
         }
@@ -584,11 +588,63 @@ async fn response_order_does_not_matter() {
 }
 
 #[tokio::test]
-async fn canary_absent_answers_become_gaps_not_empty_ranges() {
+async fn empty_canary_confirmed_by_independent_endpoint_is_accepted() {
+    let baseline = baseline_hashes(FULL_HEAD).await;
+    let (_d, store) = open();
+    let net = Net::new(false);
+    for u in [A, B] {
+        net.tune(u, |b| b.no_canary = true);
+    }
+    let s = collect(&store, &net, FULL_HEAD - FIRST_BLOCK, false).await;
+    assert_eq!(s.gaps, 0);
+    assert!(all::<Gap>(&store).is_empty());
+    assert_eq!(hashes(&store), baseline);
+    assert_contiguous(&store);
+    let mut confirmed = 0;
+    for e in store.segments().iter().filter(|e| e.kind == KIND_LOGS) {
+        let doc: Value = serde_json::from_slice(&store.read_raw(&e.id()).unwrap()).unwrap();
+        for r in doc["requests"].as_array().unwrap() {
+            if r["accepted"] == true && r["canary_logs"] == 0 {
+                assert!(r["confirmed_by"].as_str().is_some(), "{r}");
+                confirmed += 1;
+            }
+        }
+    }
+    assert!(confirmed > 0);
+}
+
+#[tokio::test]
+async fn empty_canary_confirmed_by_peer_in_another_log_order() {
+    let baseline = baseline_hashes(FULL_HEAD).await;
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.tune(A, |b| b.no_canary = true);
+    net.tune(B, |b| {
+        b.no_canary = true;
+        b.reverse = true;
+    });
+    collect(&store, &net, FULL_HEAD - FIRST_BLOCK, false).await;
+    assert!(all::<Gap>(&store).is_empty());
+    assert_eq!(hashes(&store), baseline);
+}
+
+#[tokio::test]
+async fn lying_empty_endpoint_fails_over_to_an_independent_peer() {
+    let baseline = baseline_hashes(FULL_HEAD).await;
     let (_d, store) = open();
     let net = Net::new(false);
     net.tune(A, |b| b.empty = true);
-    net.tune(B, |b| b.empty = true);
+    collect(&store, &net, FULL_HEAD - FIRST_BLOCK, false).await;
+    assert!(all::<Gap>(&store).is_empty());
+    assert_eq!(hashes(&store), baseline);
+}
+
+#[tokio::test]
+async fn unconfirmed_canary_absent_answers_become_gaps_not_empty_ranges() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.tune(A, |b| b.empty = true);
+    net.tune(B, |b| b.logs_fail = true);
     collect(&store, &net, 200, false).await;
     assert!(all::<Pair>(&store).is_empty());
     assert!(all::<PairEvent>(&store).is_empty());
@@ -603,6 +659,44 @@ async fn canary_absent_answers_become_gaps_not_empty_ranges() {
             .sum();
         assert_eq!(blocks, 201);
     }
+    assert_contiguous(&store);
+}
+
+#[tokio::test]
+async fn conflicting_empty_canary_answers_become_gaps() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.tune(A, |b| b.empty = true);
+    net.tune(B, |b| b.no_canary = true);
+    collect(&store, &net, 200, false).await;
+    assert!(all::<Pair>(&store).is_empty());
+    assert!(all::<PairEvent>(&store).is_empty());
+    let gaps = all::<Gap>(&store);
+    assert!(!gaps.is_empty());
+    assert!(gaps.iter().all(|g| g.reason.contains("canary")));
+    assert_contiguous(&store);
+}
+
+#[tokio::test]
+async fn same_operator_endpoints_cannot_confirm_an_empty_canary() {
+    const C: &str = "https://c.a.test";
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.behaviors
+        .lock()
+        .unwrap()
+        .insert(C.into(), Behavior::default());
+    net.tune(A, |b| b.no_canary = true);
+    net.tune(C, |b| b.no_canary = true);
+    net.tune(B, |b| b.logs_fail = true);
+    let cfg = config_with(
+        "gap_after_secs = 0",
+        &[(STATE, "state"), (A, "logs"), (C, "logs"), (B, "logs")],
+    );
+    collect_with(&cfg, &store, &net, 200, false).await.unwrap();
+    let gaps = all::<Gap>(&store);
+    assert!(!gaps.is_empty());
+    assert!(gaps.iter().all(|g| g.reason.contains("canary")));
     assert_contiguous(&store);
 }
 
@@ -764,6 +858,39 @@ async fn probe_drops_foreign_chains_and_excludes_endpoints_without_topic_support
         pool.head().await.is_ok(),
         "excluded endpoints still answer plain calls"
     );
+}
+
+#[tokio::test]
+async fn probe_measures_the_50_block_tier() {
+    let net = Net::new(false);
+    net.tune(A, |b| {
+        b.max_range = Some(50);
+        b.range_msg = "query exceeds max block range 50";
+        b.depth = 600_000;
+    });
+    let cfg = config_with("", &[(A, "logs")]);
+    let mut pool = RpcPool::new(
+        &net,
+        &cfg.endpoints,
+        &cfg.canary_pair,
+        cfg.canary_min_blocks,
+    );
+    let rows = pool.probe(&ALL_TOPICS).await;
+    assert!(rows[0].usable && rows[0].logs);
+    assert_eq!((rows[0].max_range, rows[0].depth_blocks), (50, 500_000));
+}
+
+#[test]
+fn rpc_config_lists_the_deep_log_endpoints() {
+    let cfg = Config::from_toml(include_str!("../../../config/rpc.toml")).unwrap();
+    let logs: Vec<&str> = cfg
+        .endpoints
+        .iter()
+        .filter(|e| e.role == collect::rpc_pool::Role::Logs)
+        .map(|e| e.url.as_str())
+        .collect();
+    assert!(logs.contains(&"https://1rpc.io/bnb"), "{logs:?}");
+    assert!(logs.contains(&"https://bsc.api.pocket.network"), "{logs:?}");
 }
 
 #[tokio::test]

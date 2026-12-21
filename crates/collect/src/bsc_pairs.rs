@@ -10,7 +10,8 @@
 //! per request the endpoint, params, total and canary log counts and the filter used. The
 //! unfiltered stream is about 2.7 GB a day, and the normalizer only needs the kept logs, so
 //! `rebuild` stays deterministic. A range that could not be proven served (the canary
-//! pair's log is missing from the response) becomes a `gap` segment, never "no events".
+//! pair's log is missing from the response and no independent endpoint returned the same
+//! log set) becomes a `gap` segment, never "no events".
 //! Segment cursors carry the block number in `seq`: `cursor_to.seq` of the last
 //! `bsc-logs` segment is the last block collected, so resume needs no separate state file.
 

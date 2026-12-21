@@ -1,7 +1,9 @@
 //! JSON-RPC endpoint pool for free, unreliable BSC nodes.
 //!
 //! Nothing a node returns is trusted blindly: a range counts as served only when the
-//! response contains a log from an always-active canary pair. Range errors split the
+//! response contains a log from an always-active canary pair. A canary-empty range is
+//! accepted only when a second endpoint run by a different operator returns the same log
+//! set (a single node can be out of sync or silently drop logs). Range errors split the
 //! range; any other failure fails over to the next endpoint.
 //!
 //! Log queries carry only a topic filter (free nodes cap address arrays at 10 or refuse
@@ -18,7 +20,7 @@ use tokio::time::Instant;
 use crate::http::HttpPost;
 
 pub const BSC_CHAIN_ID: &str = "0x38";
-const MAX_RANGES: [u64; 5] = [1_000, 500, 100, 25, 10];
+const MAX_RANGES: [u64; 6] = [1_000, 500, 100, 50, 25, 10];
 const DEPTH_OFFSETS: [u64; 11] = [
     50_000, 200_000, 500_000, 1_000_000, 2_000_000, 3_000_000, 5_000_000, 6_000_000, 8_000_000,
     10_000_000, 15_000_000,
@@ -60,6 +62,9 @@ pub struct Request {
     pub to_block: u64,
     pub total_logs: Option<usize>,
     pub canary_logs: usize,
+    /// Endpoint of another operator that returned the identical logs for a canary-empty range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by: Option<String>,
     pub error: Option<String>,
     pub accepted: bool,
     pub filter: String,
@@ -226,6 +231,73 @@ pub fn parse_quantity(v: &Value) -> Option<u64> {
 fn is_rate_limit(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.contains("rate") || m.contains("too many requests") || m.contains("429")
+}
+
+fn host_of(url: &str) -> &str {
+    let (_, rest) = url.split_once("://").unwrap_or(("", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    }
+}
+
+/// Operator identity used for quorum: two URLs sharing the last two host labels belong to
+/// the same provider (`rpc-bsc.48.club` and `0.48.club`), so they never confirm each other.
+fn operator_of(url: &str) -> String {
+    let host = host_of(url).to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    let ipv4 = !labels.is_empty()
+        && labels
+            .iter()
+            .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()));
+    if labels.len() <= 2 || ipv4 {
+        host
+    } else {
+        format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
+    }
+}
+
+/// Fields that identify a log, normalized so two providers' responses compare equal
+/// regardless of key order, hex case, extra fields or array order.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LogKey {
+    block_number: Option<u64>,
+    log_index: Option<u64>,
+    block_timestamp: Option<u64>,
+    transaction_index: Option<u64>,
+    block_hash: String,
+    transaction_hash: String,
+    address: String,
+    topics: Vec<String>,
+    data: String,
+    removed: bool,
+}
+
+fn canonical_logs(logs: &[Value]) -> Vec<LogKey> {
+    let lower = |v: &Value| v.as_str().unwrap_or_default().to_ascii_lowercase();
+    let mut keys: Vec<LogKey> = logs
+        .iter()
+        .map(|l| LogKey {
+            block_number: parse_quantity(&l["blockNumber"]),
+            log_index: parse_quantity(&l["logIndex"]),
+            block_timestamp: parse_quantity(&l["blockTimestamp"]),
+            transaction_index: parse_quantity(&l["transactionIndex"]),
+            block_hash: lower(&l["blockHash"]),
+            transaction_hash: lower(&l["transactionHash"]),
+            address: lower(&l["address"]),
+            topics: l["topics"]
+                .as_array()
+                .map(|a| a.iter().map(lower).collect())
+                .unwrap_or_default(),
+            data: lower(&l["data"]),
+            removed: l["removed"].as_bool().unwrap_or(false),
+        })
+        .collect();
+    keys.sort();
+    keys
 }
 
 fn is_range_error(msg: &str) -> bool {
@@ -568,6 +640,7 @@ impl<H: HttpPost> RpcPool<H> {
             to_block: t,
             total_logs: None,
             canary_logs: 0,
+            confirmed_by: None,
             error: None,
             accepted: false,
             filter: String::new(),
@@ -594,10 +667,30 @@ impl<H: HttpPost> RpcPool<H> {
             })
             .count();
         if t - f + 1 >= self.canary_min_blocks && req.canary_logs == 0 {
-            return fail(
-                req,
-                CallError::Other("canary pair returned no logs; range not served".into()),
-            );
+            match self
+                .confirm_empty_canary(ep, f, t, topics, &logs, validate)
+                .await
+            {
+                Some(peer) => {
+                    tracing::info!(
+                        from = f,
+                        to = t,
+                        endpoint = %redact_url(&ep.url),
+                        peer = %redact_url(&peer),
+                        "canary quiet; independent endpoint returned the same logs"
+                    );
+                    req.confirmed_by = Some(peer);
+                }
+                None => {
+                    return fail(
+                        req,
+                        CallError::Other(
+                            "canary pair returned no logs; no independent endpoint confirmed the range"
+                                .into(),
+                        ),
+                    );
+                }
+            }
         }
         if let Err(m) = validate(&logs) {
             return fail(req, CallError::Other(m));
@@ -605,6 +698,73 @@ impl<H: HttpPost> RpcPool<H> {
         req.accepted = true;
         req.logs = logs;
         Ok(req)
+    }
+
+    /// Confirms a canary-empty answer by asking another endpoint, run by a different
+    /// operator, for the same range. Accepted only when both return the same canonical log
+    /// set: a quiet canary and a node that silently drops logs look identical alone.
+    async fn confirm_empty_canary(
+        &self,
+        ep: &Endpoint,
+        f: u64,
+        t: u64,
+        topics: &[&str],
+        logs: &[Value],
+        validate: &dyn Fn(&[Value]) -> Result<(), String>,
+    ) -> Option<String> {
+        let filter = json!({
+            "fromBlock": hex_quantity(f), "toBlock": hex_quantity(t), "topics": [topics],
+        });
+        let mine = canonical_logs(logs);
+        let own_operator = operator_of(&ep.url);
+        let head = self.head.load(Ordering::Relaxed);
+        let mut peers: Vec<&Endpoint> = self
+            .eps
+            .iter()
+            .filter(|p| {
+                p.logs()
+                    && p.url != ep.url
+                    && operator_of(&p.url) != own_operator
+                    && !p.cooling()
+                    && t - f < p.max_range()
+            })
+            .collect();
+        peers.sort_by_key(|p| {
+            (
+                head != 0 && head.saturating_sub(f) > p.depth(),
+                std::cmp::Reverse(p.max_range()),
+                std::cmp::Reverse(p.depth()),
+            )
+        });
+        for peer in peers {
+            match self.rpc(peer, "eth_getLogs", &json!([filter])).await {
+                Ok(Value::Array(other)) => {
+                    if validate(&other).is_err() {
+                        continue;
+                    }
+                    if canonical_logs(&other) == mine {
+                        return Some(peer.url.clone());
+                    }
+                    tracing::warn!(
+                        from = f,
+                        to = t,
+                        endpoint = %redact_url(&ep.url),
+                        peer = %redact_url(&peer.url),
+                        "canary quiet but the independent endpoint returned different logs; rejecting range"
+                    );
+                    return None;
+                }
+                Ok(_) => continue,
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %redact_url(&peer.url),
+                        error = e.message(),
+                        "quorum peer failed; trying the next one"
+                    );
+                }
+            }
+        }
+        None
     }
 
     async fn canary_in_topic_query(&self, ep: &Endpoint, f: u64, t: u64, topics: &[&str]) -> bool {
@@ -779,5 +939,78 @@ mod tests {
             err.contains("https://rpc.example") && err.contains("https://rpc2.example"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn operator_groups_subdomains_of_one_provider_but_not_distinct_hosts() {
+        assert_eq!(
+            operator_of("https://rpc-bsc.48.club/"),
+            operator_of("https://0.48.club?key=x")
+        );
+        assert_ne!(
+            operator_of("https://bsc.blockrazor.xyz"),
+            operator_of("https://bsc.api.pocket.network")
+        );
+        assert_ne!(
+            operator_of("https://127.0.0.1:8545"),
+            operator_of("https://127.0.0.2:8545")
+        );
+        assert_eq!(operator_of("https://user:pw@bsc.drpc.org/path"), "drpc.org");
+    }
+
+    #[test]
+    fn canonical_logs_ignore_array_order_and_hex_case_but_not_used_fields() {
+        let a = json!([
+            {"blockNumber": "0x2", "logIndex": "0x0", "blockTimestamp": "0x10", "transactionIndex": "0x1", "address": "0xAA", "topics": ["0xBB"], "data": "0xCC", "blockHash": "0xDD", "transactionHash": "0xEE", "removed": false},
+            {"blockNumber": "0x1", "logIndex": "0x1", "blockTimestamp": "0x0F", "transactionIndex": "0x2", "address": "0xAA", "topics": ["0xBB"], "data": "0xCC", "blockHash": "0xDD", "transactionHash": "0xEF", "removed": false},
+        ]);
+        let b = json!([
+            {"blockNumber": "0x1", "logIndex": "0x1", "blockTimestamp": "0xf", "transactionIndex": "0x2", "address": "0xaa", "topics": ["0xbb"], "data": "0xcc", "blockHash": "0xdd", "transactionHash": "0xef", "removed": false, "extra": 1},
+            {"blockNumber": "0x2", "logIndex": "0x0", "blockTimestamp": "0x10", "transactionIndex": "0x1", "address": "0xaa", "topics": ["0xbb"], "data": "0xcc", "blockHash": "0xdd", "transactionHash": "0xee", "removed": false},
+        ]);
+        assert_eq!(
+            canonical_logs(a.as_array().unwrap()),
+            canonical_logs(b.as_array().unwrap())
+        );
+
+        let mut different_ts = b.clone();
+        different_ts[0]["blockTimestamp"] = json!("0x10");
+        assert_ne!(
+            canonical_logs(a.as_array().unwrap()),
+            canonical_logs(different_ts.as_array().unwrap())
+        );
+        let mut different_tx_index = b;
+        different_tx_index[0]["transactionIndex"] = json!("0x3");
+        assert_ne!(
+            canonical_logs(a.as_array().unwrap()),
+            canonical_logs(different_tx_index.as_array().unwrap())
+        );
+    }
+
+    #[test]
+    fn request_confirmed_by_is_optional_for_old_and_normal_documents() {
+        let legacy = json!({
+            "endpoint": "https://a.test",
+            "params": {"fromBlock": "0x1", "toBlock": "0x2", "topics": [["0xaa"]]},
+            "from_block": 1,
+            "to_block": 2,
+            "total_logs": 0,
+            "canary_logs": 0,
+            "error": null,
+            "accepted": true,
+            "filter": "factory=0x; kept=0",
+            "logs": [],
+        });
+        let req: Request = serde_json::from_value(legacy).unwrap();
+        assert_eq!(req.confirmed_by, None);
+        let encoded = serde_json::to_value(&req).unwrap();
+        assert!(encoded.get("confirmed_by").is_none());
+
+        let confirmed = Request {
+            confirmed_by: Some("https://b.test".into()),
+            ..req
+        };
+        let encoded = serde_json::to_value(&confirmed).unwrap();
+        assert_eq!(encoded["confirmed_by"], "https://b.test");
     }
 }

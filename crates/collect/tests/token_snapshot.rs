@@ -67,7 +67,7 @@ fn revert() -> Value {
 }
 
 fn block(calls: Vec<Value>) -> Value {
-    json!([{"number": "0x65", "calls": calls}])
+    json!([{"number": "0x65", "timestamp": "0x6b29723b", "calls": calls}])
 }
 
 const EXPECTED: u128 = 1_000_000_000_000;
@@ -93,6 +93,18 @@ fn sims(buy_pct: u128, sell_pct: u128) -> (Value, Value) {
     (r1, r2)
 }
 
+/// Two simulated blocks for the delayed-sell check: `[buy, approve]`, then the sell calls
+/// copied from round 2 so a passing delayed check matches the immediate tax.
+fn delayed_sims(buy_pct: u128, sell_pct: u128) -> Value {
+    let (_, r2) = sims(buy_pct, sell_pct);
+    let calls = r2[0]["calls"].as_array().unwrap();
+    json!([
+        {"number": "0x65", "timestamp": "0x6b29723b", "calls": [ok("0x"), ok("0x")]},
+        {"number": "0x66", "timestamp": "0x6b29723c",
+         "calls": [calls[3].clone(), calls[4].clone(), calls[5].clone()]},
+    ])
+}
+
 #[derive(Clone)]
 struct World {
     code: &'static str,
@@ -105,6 +117,7 @@ struct World {
     lp: (u128, u128, u128),
     sim1: Value,
     sim2: Value,
+    delayed: Value,
 }
 
 impl World {
@@ -121,11 +134,17 @@ impl World {
             lp: (10_000, 4_000, 1_000),
             sim1,
             sim2,
+            delayed: delayed_sims(5, 10),
         }
     }
 
     fn with_sims(mut self, s: (Value, Value)) -> World {
         (self.sim1, self.sim2) = s;
+        self
+    }
+
+    fn with_delayed(mut self, delayed: Value) -> World {
+        self.delayed = delayed;
         self
     }
 }
@@ -136,6 +155,7 @@ struct Behavior {
     no_simulate: bool,
     down: bool,
     sim_error: bool,
+    reject_delayed_override: bool,
 }
 
 struct Net {
@@ -217,11 +237,17 @@ impl Net {
             "eth_simulateV1" if b.no_simulate => err("Only core evm requests are allowed"),
             "eth_simulateV1" if b.sim_error => err("header not found"),
             "eth_simulateV1" => {
-                let calls = params[0]["blockStateCalls"][0]["calls"].as_array().unwrap();
-                match calls.len() {
-                    1 => result(block(vec![ok(&format!("0x{}", word(42)))])),
-                    3 => result(w.sim1),
-                    6 => result(w.sim2),
+                let blocks = params[0]["blockStateCalls"].as_array().unwrap();
+                let calls = blocks[0]["calls"].as_array().unwrap();
+                match (blocks.len(), calls.len()) {
+                    (2, 2) if b.reject_delayed_override => err("blockOverrides are not supported"),
+                    (2, 2) if blocks[1]["blockOverrides"]["time"].as_str().is_none() => {
+                        err("missing block time override")
+                    }
+                    (2, 2) => result(w.delayed.clone()),
+                    (_, 1) => result(block(vec![ok(&format!("0x{}", word(42)))])),
+                    (_, 3) => result(w.sim1),
+                    (_, 6) => result(w.sim2),
                     _ => err("unexpected"),
                 }
             }
@@ -512,6 +538,8 @@ async fn sellability_verdicts() {
         differs[0]["calls"][1] = ok(&format!("0x{}", word(1)));
         let mut no_quote = std_sims.1.clone();
         no_quote[0]["calls"][3] = revert();
+        let mut delayed_no_quote = delayed_sims(5, 10);
+        delayed_no_quote[1]["calls"][0] = revert();
         let w = World::standard();
         vec![
             (
@@ -523,7 +551,9 @@ async fn sellability_verdicts() {
             ),
             (
                 "no tax",
-                w.clone().with_sims(sims(0, 0)),
+                w.clone()
+                    .with_sims(sims(0, 0))
+                    .with_delayed(delayed_sims(0, 0)),
                 Sellable::Yes,
                 Some(0),
                 Some(0),
@@ -551,7 +581,9 @@ async fn sellability_verdicts() {
             ),
             (
                 "sell quote missing",
-                w.clone().with_sims((std_sims.0.clone(), no_quote)),
+                w.clone()
+                    .with_sims((std_sims.0.clone(), no_quote))
+                    .with_delayed(delayed_no_quote),
                 Sellable::Yes,
                 Some(500),
                 None,
@@ -606,6 +638,42 @@ async fn sellability_verdicts() {
             "{name}"
         );
     }
+}
+
+#[tokio::test]
+async fn delayed_sell_revert_vetoes_a_passing_immediate_round_trip() {
+    let mut delayed = delayed_sims(5, 10);
+    delayed[1]["calls"][1] = revert();
+    let (row, _) = snapshot_with(World::standard().with_delayed(delayed), |_| {}).await;
+    assert_eq!(row.sellable, Sellable::No);
+    assert_eq!(row.buy_tax_bps, Some(500));
+    assert_eq!(row.method, "simulate_v1");
+}
+
+#[tokio::test]
+async fn delayed_sell_higher_tax_becomes_the_worst_sell_tax() {
+    let (row, _) = snapshot_with(World::standard().with_delayed(delayed_sims(5, 80)), |_| {}).await;
+    assert_eq!(row.sellable, Sellable::Yes);
+    assert_eq!(row.buy_tax_bps, Some(500));
+    assert_eq!(row.sell_tax_bps, Some(8000));
+}
+
+#[tokio::test]
+async fn unsupported_delayed_override_keeps_the_immediate_verdict() {
+    let (row, net) = snapshot_with(World::standard(), |n| {
+        for u in [S1, S2] {
+            n.tune(u, |b| b.reject_delayed_override = true);
+        }
+    })
+    .await;
+    assert_eq!(
+        (row.sellable, row.buy_tax_bps, row.sell_tax_bps),
+        (Sellable::Yes, Some(500), Some(1000))
+    );
+    assert!(
+        net.posts.lock().unwrap().len() >= 4,
+        "fourth request is the rejected delayed-sell override"
+    );
 }
 
 #[tokio::test]
@@ -668,10 +736,15 @@ async fn simulate_support_is_probed_per_endpoint_and_requests_are_batched() {
     let posts = net.posts.lock().unwrap().clone();
     assert_eq!(
         posts,
-        [(S1.into(), 12), (S2.into(), 1), (S2.into(), 1)],
-        "one facts batch, then two simulations on the one endpoint that supports them"
+        [
+            (S1.into(), 12),
+            (S2.into(), 1),
+            (S2.into(), 1),
+            (S2.into(), 1)
+        ],
+        "one facts batch, then the immediate rounds and the delayed-sell round"
     );
-    assert_eq!(snap.requests, 3);
+    assert_eq!(snap.requests, 4);
 
     net.posts.lock().unwrap().clear();
     let Taken::Row(_) = snap.take(&token_pair()).await.unwrap() else {
@@ -680,7 +753,7 @@ async fn simulate_support_is_probed_per_endpoint_and_requests_are_batched() {
     let posts = net.posts.lock().unwrap().clone();
     assert_eq!(
         posts.len(),
-        11 + 2,
+        11 + 3,
         "S2 has no batch: sequential facts, no creator refetch"
     );
     assert!(posts.iter().all(|(u, _)| u == S2));
@@ -784,6 +857,32 @@ async fn snapshots_are_immutable_rows_that_rebuild_reproduces() {
         2 + 8 + 64 * 8,
         "five head words, path length and two path entries"
     );
+    let delayed = doc
+        .exchanges
+        .iter()
+        .find(|e| e.label == "sim_delayed_sell")
+        .unwrap();
+    let blocks = delayed.request["params"][0]["blockStateCalls"]
+        .as_array()
+        .unwrap();
+    assert_eq!(blocks.len(), 2);
+    let time = blocks[1]["blockOverrides"]["time"].as_str().unwrap();
+    assert_eq!(
+        u64::from_str_radix(time.trim_start_matches("0x"), 16).unwrap(),
+        u64::from_str_radix("6b29723b", 16).unwrap() + 300,
+        "delayed sell moves the second block timestamp forward by the configured delay"
+    );
+
+    // An old raw document has no delayed_sell_delay_s field and no delayed exchange.
+    let mut old: Value = serde_json::from_slice(&store.read_raw(&entry.id()).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("delayed_sell_delay_s");
+    old["exchanges"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e["label"] != "sim_delayed_sell");
+    let old_doc: SnapshotDoc = serde_json::from_value(old).unwrap();
+    assert_eq!(old_doc.delayed_sell_delay_s, 0);
+    assert_eq!(ts::derive(&old_doc).unwrap(), *first);
 }
 
 #[tokio::test]
@@ -927,12 +1026,13 @@ fn snapshot_config_comes_from_the_snapshots_table() {
             c.sim_spend_wei,
             c.snapshot_offsets_min.clone(),
             c.snapshot_every_min,
-            c.snapshot_max_lag_s
+            c.snapshot_max_lag_s,
+            c.delayed_sell_delay_s
         ),
-        (10_000_000_000_000_000, vec![1, 4, 14, 59], 360, 120)
+        (10_000_000_000_000_000, vec![1, 4, 14, 59], 360, 120, 300)
     );
     let text = format!(
-        "[snapshots]\nsim_spend_wei = 5\nsnapshot_offsets_min = [2]\nsnapshot_every_min = 30\nsnapshot_max_lag_s = 9\n{base}"
+        "[snapshots]\nsim_spend_wei = 5\nsnapshot_offsets_min = [2]\nsnapshot_every_min = 30\nsnapshot_max_lag_s = 9\ndelayed_sell_delay_s = 7\n{base}"
     );
     let c = Config::from_toml(&text).unwrap().snapshots;
     assert_eq!(
@@ -940,11 +1040,13 @@ fn snapshot_config_comes_from_the_snapshots_table() {
             c.sim_spend_wei,
             c.snapshot_offsets_min,
             c.snapshot_every_min,
-            c.snapshot_max_lag_s
+            c.snapshot_max_lag_s,
+            c.delayed_sell_delay_s
         ),
-        (5, vec![2], 30, 9)
+        (5, vec![2], 30, 9, 7)
     );
     assert!(Config::from_toml(&format!("[snapshots]\nsim_spend_wei = 0\n{base}")).is_err());
+    assert!(Config::from_toml(&format!("[snapshots]\ndelayed_sell_delay_s = 0\n{base}")).is_err());
     assert!(Config::from_toml(&format!("[snapshots]\nspend = 1\n{base}")).is_err());
 }
 
@@ -988,6 +1090,37 @@ async fn run_loop_snapshots_stored_pairs_and_new_ones() {
         ),
         (2, 0, 0, 0)
     );
-    assert_eq!((summary.yes, summary.requests), (2, 6));
+    assert_eq!((summary.yes, summary.requests), (2, 8));
     assert_eq!(store.scan::<TokenSnapshot>(Cursor::MAX).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn startup_ignores_snapshot_partitions_older_than_the_lag_window() {
+    let net = Net::new(World::standard());
+    let (dir, store) = open();
+    // Reading every snapshot partition (the old startup scan) would try to parse this
+    // corrupt old part and fail; only recent partitions may be touched.
+    let old = dir
+        .path()
+        .join("tables")
+        .join(Table::TokenSnapshots.as_str())
+        .join("2000-01-01");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("part-0.parquet"), b"not parquet").unwrap();
+    let old_pairs = dir
+        .path()
+        .join("tables")
+        .join(Table::Pairs.as_str())
+        .join("2000-01-01");
+    std::fs::create_dir_all(&old_pairs).unwrap();
+    std::fs::write(old_pairs.join("part-0.parquet"), b"not parquet").unwrap();
+    let mut cfg =
+        Config::from_toml("[[endpoints]]\nurl = \"https://s1.test\"\nrole = \"state\"\n").unwrap();
+    cfg.endpoints[0].min_interval_ms = 0;
+    let pool = pool(&net, &[S1]);
+    let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let summary = ts::run_snapshots(&store, &pool, &cfg, &mut rx, &AtomicBool::new(true))
+        .await
+        .unwrap();
+    assert_eq!((summary.taken, summary.failed), (0, 0));
 }
