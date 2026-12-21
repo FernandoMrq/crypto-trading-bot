@@ -3,10 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use arrow::array::{Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use bot_core::{
-    Amount, Cursor, Gap, Kline, KlineSource, OrderIntent, Pair, PairEvent, PairEventKind, Side,
-    Table,
+    Amount, Cursor, Gap, Kline, KlineSource, OrderIntent, Pair, PairEvent, PairEventKind, Sellable,
+    Side, Table, TokenSnapshot,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sim::dataset::{
@@ -88,6 +88,7 @@ struct Data {
     klines: Vec<Kline>,
     pairs: Vec<Pair>,
     events: Vec<PairEvent>,
+    snapshots: Vec<TokenSnapshot>,
     gaps: Vec<Gap>,
 }
 
@@ -204,6 +205,7 @@ fn world() -> Data {
         klines: Vec::new(),
         pairs: Vec::new(),
         events: Vec::new(),
+        snapshots: Vec::new(),
         gaps: Vec::new(),
     };
     for (slot, (name, minute, shape)) in [
@@ -274,6 +276,7 @@ impl Data {
         d.klines.retain(|r| known_by(r.cursor(), t));
         d.pairs.retain(|r| known_by(r.cursor(), t));
         d.events.retain(|r| known_by(r.cursor(), t));
+        d.snapshots.retain(|r| known_by(r.cursor(), t));
         d.gaps.retain(|r| known_by(r.cursor(), t));
         d
     }
@@ -283,6 +286,7 @@ impl Data {
         store.append(&self.klines).unwrap();
         store.append(&self.pairs).unwrap();
         store.append(&self.events).unwrap();
+        store.append(&self.snapshots).unwrap();
         store.append(&self.gaps).unwrap();
         store
     }
@@ -555,8 +559,191 @@ fn build_reports_folds_embargo_and_a_stable_identifier() {
         std::fs::read(first.dir.join("features.parquet")).unwrap(),
         std::fs::read(again.dir.join("features.parquet")).unwrap()
     );
-    for name in ["labels.parquet", "folds.parquet", "summary.json"] {
+    assert_eq!(
+        std::fs::read(first.dir.join("text.parquet")).unwrap(),
+        std::fs::read(again.dir.join("text.parquet")).unwrap()
+    );
+    for name in [
+        "labels.parquet",
+        "folds.parquet",
+        "text.parquet",
+        "summary.json",
+    ] {
         assert!(first.dir.join(name).exists(), "{name}");
+    }
+}
+
+fn text_snapshot(pair: &str, at_ms: i64, block: u64, name: &str, symbol: &str) -> TokenSnapshot {
+    TokenSnapshot {
+        token: format!("tok_{pair}"),
+        pair: pair.into(),
+        block_number: block,
+        bytecode_hash: "0xcode".into(),
+        name: name.into(),
+        symbol: symbol.into(),
+        decimals: Some(18),
+        total_supply: None,
+        owner: None,
+        creator: Some("0xcreator".into()),
+        reserve_token: Amount(1),
+        reserve_quote: Amount(1),
+        lp_burned_share_bps: Some(10_000),
+        sellable: Sellable::Yes,
+        buy_tax_bps: Some(0),
+        sell_tax_bps: Some(0),
+        method: "simulate_v1".into(),
+        event_time_ms: at_ms - 1000,
+        available_at_ms: at_ms,
+        seq: block,
+    }
+}
+
+type TextRows = Vec<(i64, Option<String>, Option<String>)>;
+
+fn read_text(dir: &Path) -> TextRows {
+    let file = std::fs::File::open(dir.join("text.parquet")).unwrap();
+    let batches = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut out = Vec::new();
+    for batch in batches {
+        let batch = batch.unwrap();
+        let id = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let name = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let symbol = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            out.push((
+                id.value(i),
+                (!name.is_null(i)).then(|| name.value(i).to_owned()),
+                (!symbol.is_null(i)).then(|| symbol.value(i).to_owned()),
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn text_sidecar_uses_only_snapshots_delivered_by_the_decision_time() {
+    let dir = TempDir::new().unwrap();
+    let mut data = world();
+    let store_probe = data.clone().write(dir.path());
+    let set = feature_set_from_toml(FEATURES_TOML).unwrap();
+    let rows = collect_features(&store_probe, &set, (D0, END)).unwrap();
+    let w0 = rows
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.pair == "w" && r.age_index == 0)
+        .unwrap();
+    let w1 = rows
+        .iter()
+        .enumerate()
+        .find(|(_, r)| r.pair == "w" && r.age_index == 1)
+        .unwrap();
+    let (w0_id, w0_at) = (w0.0, w0.1.decision_ms);
+    let (w1_id, w1_at) = (w1.0, w1.1.decision_ms);
+    // At the exact decision time: visible. Between the two decisions: newest for age 1.
+    // After the last decision: future, never visible.
+    data.snapshots
+        .push(text_snapshot("w", w0_at, 1, "Old Name", "OLD"));
+    data.snapshots
+        .push(text_snapshot("w", w0_at + 1, 2, "New Name", "NEW"));
+    data.snapshots
+        .push(text_snapshot("w", w1_at + 1, 3, "Future", "FUT"));
+
+    let out = TempDir::new().unwrap();
+    let store_dir = TempDir::new().unwrap();
+    let store = data.write(store_dir.path());
+    let summary = build(&store, out.path(), (D0, END), false).unwrap();
+    let text = read_text(&summary.dir);
+    assert_eq!(text.len(), rows.len());
+    assert_eq!(
+        text[w0_id],
+        (w0_id as i64, Some("Old Name".into()), Some("OLD".into()))
+    );
+    assert_eq!(
+        text[w1_id],
+        (w1_id as i64, Some("New Name".into()), Some("NEW".into()))
+    );
+    assert!(text.iter().any(|(_, n, s)| n.is_none() && s.is_none()));
+    assert!(
+        text.iter()
+            .all(|(_, n, s)| n.as_deref() != Some("Future") && s.as_deref() != Some("FUT"))
+    );
+}
+
+#[test]
+fn text_sidecar_is_deterministic_and_cut_at_t_leaves_earlier_rows_unchanged() {
+    let mut data = world();
+    let probe_dir = TempDir::new().unwrap();
+    let probe_store = data.clone().write(probe_dir.path());
+    let set = feature_set_from_toml(FEATURES_TOML).unwrap();
+    let rows = collect_features(&probe_store, &set, (D0, END)).unwrap();
+    let early = rows
+        .iter()
+        .find(|r| r.pair == "x" && r.age_index == 0)
+        .unwrap();
+    let cut = early.decision_ms;
+    // Delivered before the cut; a much later snapshot is cut away.
+    data.snapshots
+        .push(text_snapshot("x", cut - 1, 1, "Early", "EAR"));
+    data.snapshots
+        .push(text_snapshot("x", cut + 1, 2, "Late", "LATE"));
+    let dir = TempDir::new().unwrap();
+    let store = data.write(dir.path());
+    let (out_a, out_b, out_cut) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let first = build(&store, out_a.path(), (D0, END), false).unwrap();
+    let again = build(&store, out_b.path(), (D0, END), false).unwrap();
+    assert_eq!(
+        std::fs::read(first.dir.join("text.parquet")).unwrap(),
+        std::fs::read(again.dir.join("text.parquet")).unwrap()
+    );
+    let full = read_text(&first.dir);
+    let early_id = rows.iter().position(|r| r == early).unwrap() as i64;
+    assert_eq!(
+        full.iter().find(|(id, _, _)| *id == early_id),
+        Some(&(early_id, Some("Early".into()), Some("EAR".into())))
+    );
+    // Name only before cut; the Late snapshot after cut does not reach earlier rows.
+    let before_cut: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.decision_ms <= cut)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        full.iter()
+            .filter(|(id, _, _)| before_cut.contains(&(*id as usize)))
+            .all(|(_, n, s)| n.as_deref() != Some("Late") && s.as_deref() != Some("LATE"))
+    );
+
+    let cut_dir = TempDir::new().unwrap();
+    let cut_store = data.truncated(cut).write(cut_dir.path());
+    let cut_summary = build(&cut_store, out_cut.path(), (D0, END), false).unwrap();
+    let cut_text = read_text(&cut_summary.dir);
+    for (id, name, symbol) in &full {
+        if before_cut.contains(&(*id as usize)) {
+            assert!(
+                cut_text.contains(&(*id, name.clone(), symbol.clone())),
+                "row {id} changed after cutting at {cut}"
+            );
+        }
     }
 }
 
@@ -721,7 +908,7 @@ fn shipped_feature_and_label_configs_parse() {
         set.config().decision_ages_ms,
         [120_000, 300_000, 900_000, 3_600_000]
     );
-    assert_eq!(set.manifest().specs.len(), 39);
+    assert_eq!(set.manifest().specs.len(), 42);
     assert!(
         set.manifest()
             .specs

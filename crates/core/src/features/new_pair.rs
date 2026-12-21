@@ -22,6 +22,9 @@ pub(super) enum Feature {
     SellVolumeBnb(i64),
     UniqueBuyers,
     LargestBuyerShare,
+    AvgBuyBnbSinceCreation,
+    RepeatBuyerShare,
+    BuyerHhi,
     BuyTaxBps,
     SellTaxBps,
     Sellable,
@@ -89,6 +92,21 @@ pub(super) fn features(cfg: &FeatureConfig) -> Vec<(FeatureSpec, Feature)> {
             "largest_buyer_share".into(),
             since_creation,
             Feature::LargestBuyerShare,
+        ),
+        spec(
+            "avg_buy_bnb_since_creation".into(),
+            "Swap events since creation, buyer = `to`; total buy BNB / buy count",
+            Feature::AvgBuyBnbSinceCreation,
+        ),
+        spec(
+            "repeat_buyer_share".into(),
+            "Swap events since creation, buyer = `to`; buyers with >=2 buys / unique buyers",
+            Feature::RepeatBuyerShare,
+        ),
+        spec(
+            "buyer_hhi".into(),
+            "Swap events since creation, buyer = `to`; sum over buyers of (buyer buy BNB / total buy BNB)^2",
+            Feature::BuyerHhi,
         ),
         spec("buy_tax_bps".into(), snapshot, Feature::BuyTaxBps),
         spec("sell_tax_bps".into(), snapshot, Feature::SellTaxBps),
@@ -171,6 +189,27 @@ pub(super) fn eval(
             let largest = t.by_buyer.values().copied().fold(0.0, f64::max);
             (t.buy_volume > 0.0).then(|| largest / t.buy_volume)
         }
+        Feature::AvgBuyBnbSinceCreation => {
+            let t = trades(pair, cfg, window_start(ctx, pair, age(ctx, pair))?)?;
+            (t.buys > 0).then(|| t.buy_volume / t.buys as f64)
+        }
+        Feature::RepeatBuyerShare => {
+            let t = trades(pair, cfg, window_start(ctx, pair, age(ctx, pair))?)?;
+            let unique = t.by_buyer.len();
+            (unique > 0).then(|| {
+                let repeat = t.buy_counts.values().filter(|n| **n >= 2).count();
+                repeat as f64 / unique as f64
+            })
+        }
+        Feature::BuyerHhi => {
+            let t = trades(pair, cfg, window_start(ctx, pair, age(ctx, pair))?)?;
+            (t.buy_volume > 0.0).then(|| {
+                t.by_buyer
+                    .values()
+                    .map(|v| (v / t.buy_volume).powi(2))
+                    .sum()
+            })
+        }
         Feature::BuyTaxBps => snap?.buy_tax_bps.map(f64::from),
         Feature::SellTaxBps => snap?.sell_tax_bps.map(f64::from),
         Feature::Sellable => match snap?.sellable {
@@ -247,6 +286,7 @@ struct Trades {
     buy_volume: f64,
     sell_volume: f64,
     by_buyer: BTreeMap<String, f64>,
+    buy_counts: BTreeMap<String, u64>,
 }
 
 /// Swaps delivered after `since_ms`, classified by direction; `None` when the context no
@@ -278,7 +318,9 @@ fn trades(pair: &PairState, cfg: &FeatureConfig, since_ms: i64) -> Option<Trades
             let bnb = q_in.to_f64_lossy(WBNB_DECIMALS);
             t.buys += 1;
             t.buy_volume += bnb;
-            *t.by_buyer.entry(to.to_lowercase()).or_default() += bnb;
+            let buyer = to.to_lowercase();
+            *t.by_buyer.entry(buyer.clone()).or_default() += bnb;
+            *t.buy_counts.entry(buyer).or_default() += 1;
         } else if tok_in.0 > 0 && q_out.0 > 0 {
             t.sells += 1;
             t.sell_volume += q_out.to_f64_lossy(WBNB_DECIMALS);

@@ -3,7 +3,7 @@
 //! Features come from the same `Context` a strategy sees (`ReplayFeed` + `Context::apply`
 //! + `FeatureSet::compute`), so a row is what the bot would have computed live.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use bot_core::features::{DecisionClock, FeatureConfig, FeatureManifest, FeatureSet};
-use bot_core::{Context, ContextConfig, EventFeed};
+use bot_core::{Context, ContextConfig, Cursor, EventFeed, TokenSnapshot};
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
@@ -285,6 +285,75 @@ pub fn write_features(
     write_parquet(path, fields, columns, metadata)
 }
 
+/// Latest snapshot text delivered at or before each row's decision clock; snapshots
+/// delivered later are ignored and absent snapshots stay `None`.
+fn text_for_rows(
+    store: &Store,
+    rows: &[FeatureRow],
+    from_ms: i64,
+) -> Result<Vec<Option<(String, String)>>, DatasetError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_decision = rows.iter().map(|r| r.decision_ms).max().unwrap_or(i64::MIN);
+    let mut snapshots = store
+        .scan_range::<TokenSnapshot>(
+            Cursor::end_of(from_ms.saturating_sub(1)),
+            Cursor::end_of(max_decision),
+        )
+        .map_err(|e| DatasetError::Io(e.to_string()))?;
+    snapshots.sort_by_key(TokenSnapshot::cursor);
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&i| (rows[i].decision_ms, i));
+    let mut latest: HashMap<String, (String, String)> = HashMap::new();
+    let mut out: Vec<Option<(String, String)>> = vec![None; rows.len()];
+    let mut next = 0;
+    for idx in order {
+        let decision = rows[idx].decision_ms;
+        while next < snapshots.len() && snapshots[next].available_at_ms <= decision {
+            let s = &snapshots[next];
+            latest.insert(s.pair.clone(), (s.name.clone(), s.symbol.clone()));
+            next += 1;
+        }
+        if let Some(text) = latest.get(&rows[idx].pair) {
+            out[idx] = Some(text.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn write_text(
+    path: &Path,
+    texts: &[Option<(String, String)>],
+    dataset_id: &str,
+) -> Result<(), DatasetError> {
+    let names: Vec<Option<&str>> = texts
+        .iter()
+        .map(|t| t.as_ref().map(|(name, _)| name.as_str()))
+        .collect();
+    let symbols: Vec<Option<&str>> = texts
+        .iter()
+        .map(|t| t.as_ref().map(|(_, symbol)| symbol.as_str()))
+        .collect();
+    write_parquet(
+        path,
+        vec![
+            Field::new("row_id", DataType::Int64, false),
+            Field::new("token_name", DataType::Utf8, true),
+            Field::new("token_symbol", DataType::Utf8, true),
+        ],
+        vec![
+            ids(texts.len()),
+            Arc::new(StringArray::from(names)),
+            Arc::new(StringArray::from(symbols)),
+        ],
+        vec![KeyValue::new(
+            "cryptobot.dataset_id".into(),
+            dataset_id.to_owned(),
+        )],
+    )
+}
+
 fn guard_holdout(
     holdout_toml: &str,
     range: (i64, i64),
@@ -506,6 +575,8 @@ pub fn build_dataset(req: &BuildRequest) -> Result<BuildSummary, DatasetError> {
 
     let dir = req.out_dir.join(&id);
     write_features(&dir.join("features.parquet"), &set, &rows, &[])?;
+    let texts = text_for_rows(req.store, &rows, req.from_ms)?;
+    write_text(&dir.join("text.parquet"), &texts, &id)?;
     write_parquet(
         &dir.join("labels.parquet"),
         vec![

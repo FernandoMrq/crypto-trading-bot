@@ -237,6 +237,9 @@ fn fixed_fixture_gives_fixed_vector() {
     near(v["buy_volume_bnb_300s"], 1.5);
     near(v["unique_buyers"], 2.0);
     near(v["largest_buyer_share"], 1.0 / 1.5);
+    near(v["avg_buy_bnb_since_creation"], 0.75);
+    near(v["repeat_buyer_share"], 0.0);
+    near(v["buyer_hhi"], 5.0 / 9.0);
     near(v["buy_tax_bps"], 100.0);
     near(v["sell_tax_bps"], 200.0);
     near(v["sellable"], 1.0);
@@ -259,6 +262,48 @@ fn fixed_fixture_gives_fixed_vector() {
     .sqrt();
     near(v["bnbusdt_vol_5b"], vol);
     near(v["btcusdt_ret_5b"], 0.1);
+}
+
+#[test]
+fn flow_and_buyer_features_count_repeated_buyers_case_insensitively() {
+    let set = FeatureSet::new(config()).unwrap();
+    let mut ctx = Context::new(ContextConfig::default());
+    let mut events = vec![
+        pair_row_event("p", T0),
+        sync("p", T0 + 10, 1_000_000, 10 * BNB),
+        buy("p", T0 + 100, "B1", BNB),
+        buy("p", T0 + 150, "b1", BNB / 2),
+        buy("p", T0 + 200, "B2", BNB),
+        sell("p", T0 + 210, BNB / 10),
+        tick(T0 + 250),
+    ];
+    events.sort_by_key(|e| e.order_key());
+    feed(&mut ctx, &events);
+    let v = by_name(&set, &set.compute(&ctx, ctx.pair("p").unwrap()));
+
+    near(v["unique_buyers"], 2.0);
+    near(v["avg_buy_bnb_since_creation"], 2.5 / 3.0);
+    near(v["repeat_buyer_share"], 0.5);
+    near(v["buyer_hhi"], 0.6_f64.powi(2) + 0.4_f64.powi(2));
+
+    let manifest = set.manifest();
+    for name in [
+        "avg_buy_bnb_since_creation",
+        "repeat_buyer_share",
+        "buyer_hhi",
+    ] {
+        let spec = manifest
+            .specs
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing spec {name}"));
+        assert_eq!(spec.version, 1);
+        assert!(
+            spec.inputs.contains("since creation") && spec.inputs.contains("buyer = `to`"),
+            "{name}: {}",
+            spec.inputs
+        );
+    }
 }
 
 #[test]
@@ -294,6 +339,9 @@ fn missing_stays_missing_never_zero() {
     assert_eq!(v["reserve_change_60s"], None, "no reserves a minute ago");
     assert_eq!(v["buy_tax_bps"], None);
     assert_eq!(v["sellable"], None);
+    assert_eq!(v["avg_buy_bnb_since_creation"], None);
+    assert_eq!(v["repeat_buyer_share"], None);
+    assert_eq!(v["buyer_hhi"], None);
     assert_eq!(v["creator_prior_pairs"], None);
     assert_eq!(v["bnbusdt_ret_5b"], None);
     assert_eq!(v["bnbusdt_vol_5b"], None);
@@ -314,6 +362,9 @@ fn a_gap_in_pair_data_makes_pair_features_missing_but_not_snapshot_ones() {
     assert_eq!(v["liquidity_bnb"], None, "stale after the gap");
     assert_eq!(v["buys_60s"], None);
     assert_eq!(v["unique_buyers"], None);
+    assert_eq!(v["avg_buy_bnb_since_creation"], None);
+    assert_eq!(v["repeat_buyer_share"], None);
+    assert_eq!(v["buyer_hhi"], None);
     near(v["buy_tax_bps"], 100.0);
     near(v["bnbusdt_ret_5b"], 0.05);
 }
