@@ -43,6 +43,131 @@ fn ok(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// The fixture ONNX graph with its card patched to the shipped feature manifest, so tests
+/// exercise `model_signal` loading without a trained model artifact.
+fn model_fixture(dir: &Path) -> PathBuf {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/fixtures");
+    let features = std::fs::read_to_string(config().join("features.toml")).unwrap();
+    let set = sim::dataset::feature_set_from_toml(&features).unwrap();
+    let sha = sim::dataset::feature_manifest_sha256(set.manifest());
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(fixture.join("model.onnx"), dir.join("model.onnx")).unwrap();
+    let mut card: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.join("model.json")).unwrap()).unwrap();
+    card["features"] = serde_json::json!(set.manifest().names().collect::<Vec<_>>());
+    card["feature_manifest_sha256"] = serde_json::json!(sha);
+    card["required_features"] = serde_json::json!(["age_blocks", "liquidity_bnb"]);
+    card["input_range"] = serde_json::json!({});
+    card["model_id"] = serde_json::json!("gbt-fixture-f1-c0fe8113");
+    std::fs::write(
+        dir.join("model.json"),
+        serde_json::to_vec_pretty(&card).unwrap(),
+    )
+    .unwrap();
+    dir.to_path_buf()
+}
+
+#[test]
+fn paper_model_signal_loads_the_model_and_reports_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let model = model_fixture(&dir.path().join("model"));
+    let run = dir.path().join("run");
+
+    let out = bin()
+        .args(["paper", "--strategy", "model_signal", "--data-dir"])
+        .arg(&data)
+        .arg("--out")
+        .arg(&run)
+        .arg("--model-dir")
+        .arg(&model)
+        .args(["--from", "2026-11-01", "--until", "2026-11-01T00:01:00Z"])
+        .args(["--lag-secs", "0", "--config-dir"])
+        .arg(config())
+        .output()
+        .unwrap();
+    let stdout = ok(&out);
+    assert!(stdout.contains("stopped:"), "{stdout}");
+
+    let status: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(run.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["strategy"], "model_signal");
+    assert_eq!(status["model"], "gbt-fixture-f1-c0fe8113");
+
+    let audit = std::fs::read_to_string(run.join("audit.jsonl")).unwrap();
+    let start: serde_json::Value = serde_json::from_str(audit.lines().next().unwrap()).unwrap();
+    assert_eq!(start["kind"], "run_start");
+    assert_eq!(start["model"], "gbt-fixture-f1-c0fe8113");
+}
+
+#[test]
+fn paper_model_signal_requires_a_model_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let out = bin()
+        .args(["paper", "--strategy", "model_signal", "--data-dir"])
+        .arg(&data)
+        .args(["--from", "2026-11-01", "--until", "2026-11-01T00:01:00Z"])
+        .args(["--lag-secs", "0", "--config-dir"])
+        .arg(config())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("model_signal needs --model-dir"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn paper_compare_model_signal_uses_the_model_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let model = model_fixture(&dir.path().join("model"));
+    let run = dir.path().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let audit = concat!(
+        "{\"mode\":\"paper\",\"kind\":\"run_start\",\"from_ms\":1000,",
+        "\"strategy\":\"model_signal\"}\n",
+        "{\"mode\":\"paper\",\"kind\":\"run_end\",\"last_event_ms\":1000,\"ok\":true}\n"
+    );
+    std::fs::write(run.join("audit.jsonl"), audit).unwrap();
+
+    let missing = bin()
+        .args(["paper-compare", "--run-dir"])
+        .arg(&run)
+        .arg("--data-dir")
+        .arg(&data)
+        .arg("--config-dir")
+        .arg(config())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("model_signal needs --model-dir"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    let out = bin()
+        .args(["paper-compare", "--run-dir"])
+        .arg(&run)
+        .arg("--data-dir")
+        .arg(&data)
+        .arg("--model-dir")
+        .arg(&model)
+        .arg("--config-dir")
+        .arg(config())
+        .output()
+        .unwrap();
+    let stdout = ok(&out);
+    assert!(stdout.contains("no differences"), "{stdout}");
+}
+
 #[test]
 fn paper_runs_beside_a_collector_holding_the_lock_and_writes_nothing_to_the_store() {
     let dir = tempfile::tempdir().unwrap();

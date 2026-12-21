@@ -1,7 +1,7 @@
 ---
-state: awaiting operator decision
-next_step: "awaiting operator decision on Rust port"
-blocker: "No Rust port on current evidence: Laya gate 6/5,000 trainable items with text; survival screen 3/2,186 snapshot-covered validation rows; rerun after snapshots accumulate"
+state: em andamento
+next_step: "Rust port in progress: model_signal paper wiring and bounded Laya advisor core landed; wire laya-rust/ONNX backend after a promoted checkpoint"
+blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-21
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
@@ -29,7 +29,7 @@ Laya and strategy evaluations are recorded. Four plans run in order:
 | Data readiness | Dataset `22a347e6eb175c9dfd5b7a71815f954769bb002fd1674329154cf9968cb5d0e0`: 100,331 rows, 3,211 trainable items; snapshot-only features 99.6% missing; only 3 of 2,186 trainable validation rows have complete snapshot coverage. |
 | Laya | **`insufficient data`**: gate counts 6 of 5,000 trainable items with sanitized text (2 win / 1 loss / 3 unsellable); no dry-run, fine-tune or variant comparison was run. |
 | Strategy | **`insufficient data`** overall: H1 survival screen `insufficient data` (sparse snapshots); H2/H3 flow/buyer `not supported` (0 of 3 folds beat baseline on Brier, EV and realized net). Offline evidence only; locked holdout untouched. |
-| Rust port | Not started (`crates/model`, `crates/strategies`, `crates/bot`, `laya-rust`/ONNX unchanged); awaiting operator decision. |
+| Rust port | In progress after operator approval: `model_signal` runs in `paper`/`paper-compare` with model id in status/audit; bounded Laya advisor core (state parity, cache, timeout, veto-only) is in `crates/model`; ONNX/laya-rust backend and checkpoint wiring wait for a promoted checkpoint. |
 
 ## Open cards
 

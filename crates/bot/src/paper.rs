@@ -17,14 +17,18 @@ use exec::{
 use sim::holdout::parse_time_ms;
 use sim::{ReplayFeed, ReplayOptions, SimConfig, read_window, risk_config_from_toml};
 use store::Store;
+use strategies::MODEL_SIGNAL;
 
 use crate::replay::StrategyConfigs;
 
 #[derive(clap::Args)]
 pub struct PaperArgs {
-    /// no_trade, buy_every_new_pair, filtered_new_pair or kline_momentum
+    /// no_trade, buy_every_new_pair, filtered_new_pair, model_signal or kline_momentum
     #[arg(long)]
     strategy: String,
+    /// model_signal only: folder with model.onnx and model.json (one fold's export)
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
     /// Store to tail (read-only). Defaults to $CRYPTOBOT_DATA_DIR, else ~/.local/share/cryptobot
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -78,6 +82,9 @@ pub struct CompareArgs {
     /// A finished paper run folder
     #[arg(long)]
     run_dir: PathBuf,
+    /// model_signal only: folder with model.onnx and model.json (one fold's export)
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
     #[arg(long)]
     data_dir: Option<PathBuf>,
     #[arg(long, default_value = "config")]
@@ -115,7 +122,17 @@ pub fn run(args: PaperArgs, stop: Arc<AtomicBool>) -> Result<(), String> {
     let sim_config = SimConfig::from_toml(&sim_toml)?;
     let risk = risk_config_from_toml(&risk_toml)?;
     let configs = StrategyConfigs::from_toml(&read_config(&args.config_dir, "strategies.toml")?)?;
-    let mut build = configs.build(&args.strategy, None)?;
+    let features_toml = if args.strategy == MODEL_SIGNAL {
+        read_config(&args.config_dir, "features.toml")?
+    } else {
+        String::new()
+    };
+    let mut build = configs.build_named(
+        &args.strategy,
+        None,
+        &features_toml,
+        args.model_dir.as_deref(),
+    )?;
 
     let root = match &args.data_dir {
         Some(d) => d.clone(),
@@ -278,7 +295,17 @@ pub fn compare(args: CompareArgs) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", audit_path.display()))?;
     let span = exec::span(&audit)?;
     let configs = StrategyConfigs::from_toml(&read_config(&args.config_dir, "strategies.toml")?)?;
-    let mut build = configs.build(&span.strategy, None)?;
+    let features_toml = if span.strategy == MODEL_SIGNAL {
+        read_config(&args.config_dir, "features.toml")?
+    } else {
+        String::new()
+    };
+    let mut build = configs.build_named(
+        &span.strategy,
+        None,
+        &features_toml,
+        args.model_dir.as_deref(),
+    )?;
     let sim_config = SimConfig::from_toml(&read_config(&args.config_dir, "sim.toml")?)?;
     let mut approver = sim::RiskApprover::new(risk_config_from_toml(&read_config(
         &args.config_dir,

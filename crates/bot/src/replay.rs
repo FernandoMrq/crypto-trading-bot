@@ -179,6 +179,22 @@ impl StrategyConfigs {
         })
     }
 
+    /// Builds a named strategy, including model-backed ones; `features_toml` and
+    /// `model_dir` are required only for `model_signal` and ignored for the others.
+    pub fn build_named(
+        &self,
+        name: &str,
+        slippage_bps: Option<u32>,
+        features_toml: &str,
+        model_dir: Option<&Path>,
+    ) -> Result<StrategyBuild, String> {
+        if name != MODEL_SIGNAL {
+            return self.build(name, slippage_bps);
+        }
+        let dir = model_dir.ok_or("model_signal needs --model-dir")?;
+        self.build_model_signal(features_toml, dir, slippage_bps)
+    }
+
     fn new_pair_config(&self, slippage_bps: Option<u32>) -> NewPairConfig {
         let (o, e, n) = (&self.order, &self.exits, &self.new_pair);
         NewPairConfig {
@@ -311,14 +327,7 @@ pub fn run(args: ReplayArgs) -> Result<(), Box<dyn Error>> {
         String::new()
     };
     let factory = |slippage: Option<u32>| {
-        if name != MODEL_SIGNAL {
-            return configs.build(name, slippage);
-        }
-        let dir = args
-            .model_dir
-            .as_deref()
-            .ok_or("model_signal needs --model-dir")?;
-        configs.build_model_signal(&features_toml, dir, slippage)
+        configs.build_named(name, slippage, &features_toml, args.model_dir.as_deref())
     };
     let summary = replay(&ReplayRequest {
         store: &store,
@@ -464,6 +473,25 @@ mod tests {
             .unwrap();
 
         assert!(err.contains("feature manifest"), "{err}");
+    }
+
+    #[test]
+    fn build_named_dispatches_model_signal_and_requires_its_model_dir() {
+        let c =
+            StrategyConfigs::from_toml(include_str!("../../../config/strategies.toml")).unwrap();
+        let features = include_str!("../../../config/features.toml");
+        let err = match c.build_named(MODEL_SIGNAL, None, features, None) {
+            Err(e) => e,
+            Ok(_) => panic!("model_signal without a model dir must fail"),
+        };
+        assert!(err.contains("--model-dir"), "{err}");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/fixtures");
+        let err = match c.build_named(MODEL_SIGNAL, None, features, Some(&fixture)) {
+            Err(e) => e,
+            Ok(_) => panic!("the fixture has another feature manifest"),
+        };
+        assert!(err.contains("feature manifest"), "{err}");
+        assert!(c.build_named(NO_TRADE, None, "", None).is_ok());
     }
 
     #[test]

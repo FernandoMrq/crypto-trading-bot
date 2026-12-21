@@ -16,7 +16,7 @@ a return; a replay that shows no edge is a valid outcome.
 | No-lookahead replay, cost model, risk engine, baselines, `replay` reports | implemented |
 | Leakage-free features, labels and walk-forward folds (`dataset build`) | implemented |
 | Calibrated gradient-boosted signal model (`research/`), `model_signal` replay; no edge established yet (see `.docs/research/model-card.md`) | implemented |
-| Laya advisor evaluation | [planned] |
+| Laya advisor | bounded veto module in `crates/model`; evaluation `insufficient data`, not promoted yet (see `.docs/research/laya-evaluation.md`) |
 | Paper trading (simulated fills on live data), audit log, local alerts, kill switch | implemented (Telegram alerts [planned]) |
 | Encrypted bot wallet and live trading behind a gate | [planned] |
 
@@ -97,6 +97,15 @@ cryptobot replay --strategy model_signal --from <t> --to <t> --model-dir researc
 
 `train` writes, per fold, `model.onnx` and `model.json` (dataset id, feature manifest hash, calibration, thresholds, seed, library versions) plus `report.json`; `artifacts/` is git-ignored. The Rust side (`crates/model`) uses pure-Rust `tract-onnx`, refuses a model built for another feature manifest, and gives no opinion (never a buy) on missing, non-finite or out-of-range inputs. `replay --diagnostic-no-risk` replaces the risk engine for a labelled, non-tradable ranking check.
 
+`paper` and `paper-compare` accept `--model-dir <folder with model.onnx and model.json>` for
+`model_signal`; status and the audit `run_start` record carry the model identifier.
+
+The bounded Laya advisor core (`crates/model/src/laya.rs`) renders point-in-time token text and
+features like `research/laya_dataset.py`, caches answers by checkpoint revision and state hash,
+turns timeouts/errors/out-of-range probabilities into `NoOpinion`, and is veto-only when attached
+to `model_signal` (`ModelSignal::with_laya`). Laya was not promoted (`insufficient data`), so no
+checkpoint or ONNX backend is wired into the bot config yet; see `.docs/research/laya-evaluation.md`.
+
 ## Paper trading
 
 `cryptobot paper` runs a strategy on the store the collector fills, with the replay engine's
@@ -106,6 +115,8 @@ Operation, alerts and the kill switch: [`.docs/ops/runbook.md`](.docs/ops/runboo
 
 ```bash
 cargo run --release -p cryptobot -- paper --strategy filtered_new_pair   # until Ctrl-C
+cargo run --release -p cryptobot -- paper --strategy model_signal \
+  --model-dir <folder with model.onnx and model.json>
 cargo run --release -p cryptobot -- status
 cargo run --release -p cryptobot -- stop      # kill switch: buys rejected, sells allowed
 cargo run --release -p cryptobot -- resume

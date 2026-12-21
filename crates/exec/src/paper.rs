@@ -145,10 +145,11 @@ pub fn run_paper(
         AuditLog::open(&opts.out_dir).map_err(|e| format!("audit log: {e}"))?,
     ));
     let started_ms = clock.now_ms();
+    let model = strategy.model_id().unwrap_or("none").to_owned();
     audit.borrow_mut().record(
         "run_start",
         json!({"run_id": opts.run_id, "from_ms": opts.from_ms, "strategy": strategy.name(),
-            "strategy_version": strategy.version(), "started_ms": started_ms,
+            "strategy_version": strategy.version(), "model": model, "started_ms": started_ms,
             "risk_rule_version": risk.rule_version}),
     );
     let watch = Rc::new(RefCell::new(BTreeMap::new()));
@@ -177,6 +178,7 @@ pub fn run_paper(
         last_row_ms: None,
         day_start_ms: None,
         event_ms: None,
+        model,
     };
     let reserve_blocks = opts.reserve_blocks;
     let fill_audit = Rc::clone(&audit);
@@ -313,6 +315,7 @@ struct Observed<'a> {
     last_row_ms: Option<i64>,
     day_start_ms: Option<i64>,
     event_ms: Option<i64>,
+    model: String,
 }
 
 impl Observed<'_> {
@@ -364,7 +367,7 @@ impl Observed<'_> {
             state: state.into(),
             strategy: self.inner.name().into(),
             strategy_version: self.inner.version().into(),
-            model: "none".into(),
+            model: self.model.clone(),
             started_ms: self.started_ms,
             updated_ms: now,
             event_ms: self.event_ms,

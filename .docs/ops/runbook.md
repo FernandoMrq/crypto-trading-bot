@@ -8,9 +8,11 @@ this runbook yet.
 
 ```bash
 cryptobot paper --strategy filtered_new_pair [--data-dir P] [--out DIR] [--max-seconds N]
+cryptobot paper --strategy model_signal --model-dir <model.onnx + model.json folder> [...]
 ```
 
-- Reads `config/{sim,risk,strategies,alerts}.toml` (`--config-dir` to change).
+- Reads `config/{sim,risk,strategies,alerts}.toml` (`--config-dir` to change); `model_signal`
+  also reads `features.toml` and needs `--model-dir`.
 - Tails the store by cursor. Rows are delivered once `--lag-secs` old (default 60) so the collector
   has stored them; `--poll-secs` (default 5) sets how often it looks. A row stored later than that
   is never delivered, and `paper-compare` shows it as a difference.
@@ -49,8 +51,9 @@ inspected the loop treats the switch as set. The daily loss lock (`risk.toml`
 ## Compare with replay
 
 `cryptobot paper-compare --run-dir <run folder>` replays the run's strategy over the same span
-from the store and lists decisions and fills that exist on one side only. No differences expected
-unless a row was stored late or the kill switch was used.
+from the store and lists decisions and fills that exist on one side only. `model_signal` runs also
+need `--model-dir <folder with model.onnx and model.json>`. No differences expected unless a row
+was stored late or the kill switch was used.
 
 ## Alerts
 
@@ -68,7 +71,7 @@ repository.
 | `kill_switch` | `stop` or `resume` ran. | Confirm it was you. |
 | `daily_summary` | Result and open positions at each UTC day change (event time, so a catch-up emits one per day). | Read it. |
 
-Not implemented yet: the `NoOpinion` spike alert (there is no model strategy to produce it).
+Not implemented yet: the `NoOpinion` spike alert.
 
 # Runbook: bot wallet (feature `live`)
 
