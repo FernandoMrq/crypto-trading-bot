@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +16,9 @@ use bot_core::{
     TokenSnapshot,
 };
 use model::{
-    LayaAdvice, LayaAdvisor, LayaBackend, LayaConfig, LayaVeto, LayaVetoOutcome, ModelSignal,
-    OnnxModel, Scorer, SignalConfig, format_feature, render_state, sanitize_text,
+    LayaAdvice, LayaAdvisor, LayaBackend, LayaConfig, LayaHttpBackend, LayaVeto, LayaVetoOutcome,
+    ModelSignal, OnnxModel, Scorer, SignalConfig, format_feature, outcome_question, render_state,
+    sanitize_text,
 };
 use sha2::{Digest, Sha256};
 
@@ -414,8 +417,9 @@ fn model_signal_allows_the_numeric_buy_on_laya_failure_or_allow_but_vetoes_low_s
     assert!(
         allowed
             .identity()
-            .contains("laya=rev-1 min_win_probability=0.5")
+            .contains("laya=rev-1 timeout_ms=100 backend=custom ")
     );
+    assert!(allowed.identity().contains("min_win_probability=0.5"));
     let out = allowed.entries(&ctx, &tick);
     assert_eq!(out.len(), 1, "{out:?}");
     assert!(out[0].reason.contains("laya=allow"), "{}", out[0].reason);
@@ -482,4 +486,122 @@ fn model_signal_builds_the_state_from_point_in_time_text_and_features() {
     assert_eq!(out2.len(), 1);
     assert!(out2[0].reason.contains("cached=true"), "{}", out2[0].reason);
     assert_eq!(backend.states.lock().unwrap().len(), 1);
+}
+
+fn serve_once(
+    status_line: &'static str,
+    response: serde_json::Value,
+) -> (String, std::thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        let json = serde_json::to_string(&response).unwrap();
+        let reply = format!(
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{json}",
+            json.len()
+        );
+        writer.write_all(reply.as_bytes()).unwrap();
+        String::from_utf8(body).unwrap()
+    });
+    (url, handle)
+}
+
+#[test]
+fn http_backend_posts_the_outcome_question_and_reads_the_win_probability() {
+    let (url, handle) = serve_once(
+        "HTTP/1.1 200 OK",
+        serde_json::json!({
+            "model": "fixture",
+            "answers": {
+                "outcome": {
+                    "type": "choice",
+                    "choice": "win",
+                    "probabilities": {"win": 0.73, "loss": 0.2, "unsellable": 0.07}
+                }
+            },
+            "usage": {"input_tokens": 1, "output_tokens": 0}
+        }),
+    );
+    let backend = LayaHttpBackend::new(&url, 500).unwrap();
+    assert_eq!(backend.endpoint(), format!("{url}/v1/systemone"));
+    assert_eq!(backend.identity(), format!("http={url}/v1/systemone"));
+    let advisor = LayaAdvisor::new(Arc::new(backend), config("rev-http", 500)).unwrap();
+    assert_eq!(
+        advisor.assess("token_name=Token; token_symbol=TKN"),
+        LayaAdvice::Scored {
+            win_probability: 0.73,
+            cached: false
+        }
+    );
+
+    let body = handle.join().unwrap();
+    let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(request["state"], "token_name=Token; token_symbol=TKN");
+    assert_eq!(request["questions"]["outcome"], outcome_question());
+    assert_eq!(request["questions"]["outcome"]["type"], "choice");
+    assert_eq!(
+        request["questions"]["outcome"]["criteria"]["win"],
+        "the standard buy and exits closed with positive net BNB"
+    );
+}
+
+#[test]
+fn http_backend_rejects_bad_urls_and_maps_http_errors_to_no_opinion() {
+    for bad in [
+        "",
+        "ftp://127.0.0.1:8000",
+        "https://127.0.0.1:8000",
+        "http://user:pass@127.0.0.1:8000",
+        "http://127.0.0.1:8000?x=1",
+        "http://127.0.0.1:8000#frag",
+        "http://127.0.0.1:8000/a b",
+    ] {
+        assert!(LayaHttpBackend::new(bad, 100).is_err(), "{bad}");
+    }
+    assert!(LayaHttpBackend::new("http://127.0.0.1:8000", 0).is_err());
+    assert_eq!(
+        LayaHttpBackend::new("http://127.0.0.1:8000/v1/systemone", 100)
+            .unwrap()
+            .endpoint(),
+        "http://127.0.0.1:8000/v1/systemone"
+    );
+
+    let (url, handle) = serve_once("HTTP/1.1 500 Internal Server Error", serde_json::json!({}));
+    let advisor = LayaAdvisor::new(
+        Arc::new(LayaHttpBackend::new(&url, 200).unwrap()),
+        config("rev-err", 200),
+    )
+    .unwrap();
+    assert!(matches!(advisor.assess("state"), LayaAdvice::NoOpinion(_)));
+    let _ = handle.join().unwrap();
+
+    let (url, handle) = serve_once(
+        "HTTP/1.1 200 OK",
+        serde_json::json!({"answers": {"outcome": {"probabilities": {}}}}),
+    );
+    let advisor = LayaAdvisor::new(
+        Arc::new(LayaHttpBackend::new(&url, 200).unwrap()),
+        config("rev-missing", 200),
+    )
+    .unwrap();
+    assert!(matches!(advisor.assess("state"), LayaAdvice::NoOpinion(_)));
+    let _ = handle.join().unwrap();
 }

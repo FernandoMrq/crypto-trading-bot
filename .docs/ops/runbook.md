@@ -12,7 +12,10 @@ cryptobot paper --strategy model_signal --model-dir <model.onnx + model.json fol
 ```
 
 - Reads `config/{sim,risk,strategies,alerts}.toml` (`--config-dir` to change); `model_signal`
-  also reads `features.toml` and needs `--model-dir`.
+  also reads `features.toml` and needs `--model-dir`. For the veto-only Laya advisor, pass
+  `--laya-url http://127.0.0.1:8000 --laya-revision <revision>` plus optional
+  `--laya-timeout-ms` (1000) and `--laya-min-win-probability` (0.5); it posts to
+  `POST /v1/systemone` and failure/timeout keeps the numeric decision.
 - Tails the store by cursor. Rows are delivered once `--lag-secs` old (default 60) so the collector
   has stored them; `--poll-secs` (default 5) sets how often it looks. A row stored later than that
   is never delivered, and `paper-compare` shows it as a difference.
@@ -52,8 +55,9 @@ inspected the loop treats the switch as set. The daily loss lock (`risk.toml`
 
 `cryptobot paper-compare --run-dir <run folder>` replays the run's strategy over the same span
 from the store and lists decisions and fills that exist on one side only. `model_signal` runs also
-need `--model-dir <folder with model.onnx and model.json>`. No differences expected unless a row
-was stored late or the kill switch was used.
+need `--model-dir <folder with model.onnx and model.json>` and should be given the same
+`--laya-url`/`--laya-revision`/timeout/threshold flags as the paper run. No differences expected
+unless a row was stored late or the kill switch was used.
 
 ## Alerts
 

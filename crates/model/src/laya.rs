@@ -44,6 +44,103 @@ impl LayaConfig {
 /// only needs to score one state synchronously.
 pub trait LayaBackend: Send + Sync {
     fn score(&self, state: &str, checkpoint_revision: &str) -> Result<f64, String>;
+
+    /// Stable description of the backend and its settings, included in strategy identity.
+    fn identity(&self) -> String {
+        "custom".into()
+    }
+}
+
+/// Fixed outcome question used by the training JSONL and the Rust advisor.
+pub const QUESTION_ID: &str = "outcome";
+pub const QUESTION_INSTRUCTIONS: &str =
+    "What happened after buying this new BSC token at its decision point?";
+
+pub fn outcome_question() -> serde_json::Value {
+    serde_json::json!({
+        "type": "choice",
+        "instructions": QUESTION_INSTRUCTIONS,
+        "criteria": {
+            "win": "the standard buy and exits closed with positive net BNB",
+            "loss": "the standard buy and exits closed with zero or negative net BNB",
+            "unsellable": "the position could not be sold within the horizon",
+        }
+    })
+}
+
+/// Client for a local `laya-serve` process (`POST /v1/systemone`). No credentials are
+/// accepted in the URL; the server is expected to run on localhost without auth.
+pub struct LayaHttpBackend {
+    endpoint: String,
+    agent: ureq::Agent,
+}
+
+impl LayaHttpBackend {
+    pub fn new(base_url: &str, timeout_ms: u64) -> Result<Self, String> {
+        if timeout_ms == 0 {
+            return Err("Laya timeout_ms must be positive".into());
+        }
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let Some(rest) = trimmed.strip_prefix("http://") else {
+            return Err("Laya url must start with http://".into());
+        };
+        if rest.is_empty()
+            || trimmed.contains('@')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            return Err(
+                "Laya url must be a plain http base URL without credentials, query or fragment"
+                    .into(),
+            );
+        }
+        let endpoint = if trimmed.ends_with("/v1/systemone") {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}/v1/systemone")
+        };
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(timeout_ms)))
+            .build();
+        Ok(Self {
+            endpoint,
+            agent: config.into(),
+        })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+impl LayaBackend for LayaHttpBackend {
+    fn score(&self, state: &str, _checkpoint_revision: &str) -> Result<f64, String> {
+        let body = serde_json::json!({
+            "state": state,
+            "questions": { QUESTION_ID: outcome_question() }
+        });
+        let mut response = self
+            .agent
+            .post(&self.endpoint)
+            .send_json(&body)
+            .map_err(|e| format!("Laya request failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("Laya returned HTTP {}", response.status().as_u16()));
+        }
+        let value: serde_json::Value = response
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("Laya response was not JSON: {e}"))?;
+        value
+            .pointer("/answers/outcome/probabilities/win")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| "Laya response is missing answers.outcome.probabilities.win".into())
+    }
+
+    fn identity(&self) -> String {
+        format!("http={}", self.endpoint)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +189,16 @@ impl LayaAdvisor {
 
     pub fn revision(&self) -> &str {
         &self.config.checkpoint_revision
+    }
+
+    /// Stable advisor identity, including checkpoint revision, timeout and backend.
+    pub fn identity(&self) -> String {
+        format!(
+            "{} timeout_ms={} backend={}",
+            self.config.checkpoint_revision,
+            self.config.timeout_ms,
+            self.backend.identity()
+        )
     }
 
     /// Scores `state` through the backend at most once per checkpoint revision and state.

@@ -5,9 +5,13 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use model::{ModelSignal, OnnxModel, Scorer, SignalConfig};
+use model::{
+    LayaAdvisor, LayaConfig, LayaHttpBackend, LayaVeto, ModelSignal, OnnxModel, Scorer,
+    SignalConfig,
+};
 use serde::Deserialize;
 use sim::dataset::{feature_manifest_sha256, feature_set_from_toml};
 use sim::holdout::parse_time_ms;
@@ -58,9 +62,73 @@ pub struct ReplayArgs {
     /// ranks opportunities when risk rejects everything; the result is not tradable.
     #[arg(long)]
     diagnostic_no_risk: bool,
+    /// Laya veto-only advisor for model_signal (HTTP backend)
+    #[command(flatten)]
+    laya: LayaArgs,
     /// Where run folders are written
     #[arg(long, default_value = "runs")]
     runs_dir: PathBuf,
+}
+
+/// Laya veto settings shared by replay, paper and paper-compare.
+#[derive(clap::Args, Debug, Clone)]
+pub struct LayaArgs {
+    /// Local Laya HTTP base URL (e.g. http://127.0.0.1:8000); enables the veto advisor
+    #[arg(long)]
+    pub laya_url: Option<String>,
+    /// Checkpoint revision used in the Laya cache key (required with --laya-url)
+    #[arg(long)]
+    pub laya_revision: Option<String>,
+    /// Laya call budget in milliseconds
+    #[arg(long, default_value_t = 1000)]
+    pub laya_timeout_ms: u64,
+    /// Laya win probability below which a numeric buy is vetoed
+    #[arg(long, default_value_t = 0.5)]
+    pub laya_min_win_probability: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayaOptions {
+    pub url: String,
+    pub revision: String,
+    pub timeout_ms: u64,
+    pub min_win_probability: f64,
+}
+
+impl LayaArgs {
+    pub fn resolve(&self) -> Result<Option<LayaOptions>, String> {
+        if self.laya_timeout_ms == 0 {
+            return Err("--laya-timeout-ms must be positive".into());
+        }
+        if !self.laya_min_win_probability.is_finite()
+            || !(0.0..=1.0).contains(&self.laya_min_win_probability)
+        {
+            return Err("--laya-min-win-probability must be within 0 and 1".into());
+        }
+        let revision = self
+            .laya_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty());
+        let Some(url) = self
+            .laya_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        else {
+            if revision.is_some() {
+                return Err("--laya-revision needs --laya-url".into());
+            }
+            return Ok(None);
+        };
+        let revision = revision.ok_or("--laya-url needs --laya-revision")?;
+        Ok(Some(LayaOptions {
+            url: url.to_owned(),
+            revision: revision.to_owned(),
+            timeout_ms: self.laya_timeout_ms,
+            min_win_probability: self.laya_min_win_probability,
+        }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -155,6 +223,7 @@ impl StrategyConfigs {
         features_toml: &str,
         model_dir: &Path,
         slippage_bps: Option<u32>,
+        laya: Option<&LayaOptions>,
     ) -> Result<StrategyBuild, String> {
         let set = feature_set_from_toml(features_toml)?;
         let model = OnnxModel::load(model_dir, &feature_manifest_sha256(set.manifest()))
@@ -168,10 +237,19 @@ impl StrategyConfigs {
                 required_features: m.required_features.clone(),
             },
         )?;
-        let s = NewPair::gated(
-            self.new_pair_config(slippage_bps),
-            Box::new(ModelSignal::new(scorer, set)?),
-        );
+        let mut gate = ModelSignal::new(scorer, set)?;
+        if let Some(l) = laya {
+            let backend = LayaHttpBackend::new(&l.url, l.timeout_ms)?;
+            let advisor = Arc::new(LayaAdvisor::new(
+                Arc::new(backend),
+                LayaConfig {
+                    checkpoint_revision: l.revision.clone(),
+                    timeout_ms: l.timeout_ms,
+                },
+            )?);
+            gate = gate.with_laya(LayaVeto::new(advisor, l.min_win_probability)?);
+        }
+        let s = NewPair::gated(self.new_pair_config(slippage_bps), Box::new(gate));
         Ok(StrategyBuild {
             config_hash: s.config_hash().to_owned(),
             strategy: Box::new(s),
@@ -187,12 +265,13 @@ impl StrategyConfigs {
         slippage_bps: Option<u32>,
         features_toml: &str,
         model_dir: Option<&Path>,
+        laya: Option<&LayaOptions>,
     ) -> Result<StrategyBuild, String> {
         if name != MODEL_SIGNAL {
             return self.build(name, slippage_bps);
         }
         let dir = model_dir.ok_or("model_signal needs --model-dir")?;
-        self.build_model_signal(features_toml, dir, slippage_bps)
+        self.build_model_signal(features_toml, dir, slippage_bps, laya)
     }
 
     fn new_pair_config(&self, slippage_bps: Option<u32>) -> NewPairConfig {
@@ -326,8 +405,15 @@ pub fn run(args: ReplayArgs) -> Result<(), Box<dyn Error>> {
     } else {
         String::new()
     };
+    let laya = args.laya.resolve()?;
     let factory = |slippage: Option<u32>| {
-        configs.build_named(name, slippage, &features_toml, args.model_dir.as_deref())
+        configs.build_named(
+            name,
+            slippage,
+            &features_toml,
+            args.model_dir.as_deref(),
+            laya.as_ref(),
+        )
     };
     let summary = replay(&ReplayRequest {
         store: &store,
@@ -468,6 +554,7 @@ mod tests {
                 include_str!("../../../config/features.toml"),
                 &fixture,
                 None,
+                None,
             )
             .err()
             .unwrap();
@@ -480,18 +567,79 @@ mod tests {
         let c =
             StrategyConfigs::from_toml(include_str!("../../../config/strategies.toml")).unwrap();
         let features = include_str!("../../../config/features.toml");
-        let err = match c.build_named(MODEL_SIGNAL, None, features, None) {
+        let err = match c.build_named(MODEL_SIGNAL, None, features, None, None) {
             Err(e) => e,
             Ok(_) => panic!("model_signal without a model dir must fail"),
         };
         assert!(err.contains("--model-dir"), "{err}");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/fixtures");
-        let err = match c.build_named(MODEL_SIGNAL, None, features, Some(&fixture)) {
+        let err = match c.build_named(MODEL_SIGNAL, None, features, Some(&fixture), None) {
             Err(e) => e,
             Ok(_) => panic!("the fixture has another feature manifest"),
         };
         assert!(err.contains("feature manifest"), "{err}");
-        assert!(c.build_named(NO_TRADE, None, "", None).is_ok());
+        assert!(c.build_named(NO_TRADE, None, "", None, None).is_ok());
+    }
+
+    #[test]
+    fn laya_args_validate_and_resolve() {
+        let base = LayaArgs {
+            laya_url: None,
+            laya_revision: None,
+            laya_timeout_ms: 1000,
+            laya_min_win_probability: 0.5,
+        };
+        assert_eq!(base.resolve().unwrap(), None);
+
+        let revision_only = LayaArgs {
+            laya_revision: Some("rev-1".into()),
+            ..base.clone()
+        };
+        assert!(revision_only.resolve().unwrap_err().contains("--laya-url"));
+
+        let no_revision = LayaArgs {
+            laya_url: Some("http://127.0.0.1:8000".into()),
+            ..base.clone()
+        };
+        assert!(
+            no_revision
+                .resolve()
+                .unwrap_err()
+                .contains("--laya-revision")
+        );
+
+        let ok = LayaArgs {
+            laya_url: Some(" http://127.0.0.1:8000 ".into()),
+            laya_revision: Some(" rev-1 ".into()),
+            laya_timeout_ms: 250,
+            laya_min_win_probability: 0.6,
+        };
+        assert_eq!(
+            ok.resolve().unwrap(),
+            Some(LayaOptions {
+                url: "http://127.0.0.1:8000".into(),
+                revision: "rev-1".into(),
+                timeout_ms: 250,
+                min_win_probability: 0.6,
+            })
+        );
+
+        for bad in [
+            LayaArgs {
+                laya_timeout_ms: 0,
+                ..base.clone()
+            },
+            LayaArgs {
+                laya_min_win_probability: 1.5,
+                ..base.clone()
+            },
+            LayaArgs {
+                laya_min_win_probability: f64::NAN,
+                ..base
+            },
+        ] {
+            assert!(bad.resolve().is_err());
+        }
     }
 
     #[test]

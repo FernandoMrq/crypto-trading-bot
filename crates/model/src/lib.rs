@@ -7,8 +7,9 @@ mod onnx;
 mod signal;
 
 pub use laya::{
-    LayaAdvice, LayaAdvisor, LayaBackend, LayaConfig, LayaVeto, LayaVetoOutcome, MISSING_TEXT,
-    TEXT_CAP, format_feature, render_state, sanitize_text,
+    LayaAdvice, LayaAdvisor, LayaBackend, LayaConfig, LayaHttpBackend, LayaVeto, LayaVetoOutcome,
+    MISSING_TEXT, QUESTION_ID, QUESTION_INSTRUCTIONS, TEXT_CAP, format_feature, outcome_question,
+    render_state, sanitize_text,
 };
 pub use onnx::{Calibration, ModelCard, ModelError, OnnxModel, Thresholds};
 pub use signal::{Assessment, ModelSignal, NoOpinion, Scorer, SignalConfig};

@@ -19,7 +19,7 @@ use sim::{ReplayFeed, ReplayOptions, SimConfig, read_window, risk_config_from_to
 use store::Store;
 use strategies::MODEL_SIGNAL;
 
-use crate::replay::StrategyConfigs;
+use crate::replay::{LayaArgs, StrategyConfigs};
 
 #[derive(clap::Args)]
 pub struct PaperArgs {
@@ -29,6 +29,9 @@ pub struct PaperArgs {
     /// model_signal only: folder with model.onnx and model.json (one fold's export)
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    /// Laya veto-only advisor for model_signal (HTTP backend)
+    #[command(flatten)]
+    laya: LayaArgs,
     /// Store to tail (read-only). Defaults to $CRYPTOBOT_DATA_DIR, else ~/.local/share/cryptobot
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -85,6 +88,9 @@ pub struct CompareArgs {
     /// model_signal only: folder with model.onnx and model.json (one fold's export)
     #[arg(long)]
     model_dir: Option<PathBuf>,
+    /// Laya veto-only advisor for model_signal (HTTP backend)
+    #[command(flatten)]
+    laya: LayaArgs,
     #[arg(long)]
     data_dir: Option<PathBuf>,
     #[arg(long, default_value = "config")]
@@ -127,11 +133,13 @@ pub fn run(args: PaperArgs, stop: Arc<AtomicBool>) -> Result<(), String> {
     } else {
         String::new()
     };
+    let laya = args.laya.resolve()?;
     let mut build = configs.build_named(
         &args.strategy,
         None,
         &features_toml,
         args.model_dir.as_deref(),
+        laya.as_ref(),
     )?;
 
     let root = match &args.data_dir {
@@ -300,11 +308,13 @@ pub fn compare(args: CompareArgs) -> Result<(), String> {
     } else {
         String::new()
     };
+    let laya = args.laya.resolve()?;
     let mut build = configs.build_named(
         &span.strategy,
         None,
         &features_toml,
         args.model_dir.as_deref(),
+        laya.as_ref(),
     )?;
     let sim_config = SimConfig::from_toml(&read_config(&args.config_dir, "sim.toml")?)?;
     let mut approver = sim::RiskApprover::new(risk_config_from_toml(&read_config(

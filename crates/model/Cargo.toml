@@ -15,6 +15,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 unicode-general-category = "1.1.0"
+# Local Laya HTTP API client (no TLS, localhost server only); pure Rust, blocking.
+ureq = { version = "3.5.2", default-features = false, features = ["json"] }
 # Pure Rust ONNX runtime: `ort` downloads a prebuilt native library at build time.
 tract-onnx = "0.23.11"
 

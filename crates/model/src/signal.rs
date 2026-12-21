@@ -190,7 +190,7 @@ impl EntryGate for ModelSignal {
         let laya = match &self.laya {
             Some(veto) => format!(
                 " laya={} min_win_probability={}",
-                veto.advisor().revision(),
+                veto.advisor().identity(),
                 veto.min_win_probability()
             ),
             None => " laya=none".into(),

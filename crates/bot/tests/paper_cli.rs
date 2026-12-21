@@ -82,6 +82,10 @@ fn paper_model_signal_loads_the_model_and_reports_its_id() {
         .arg(&run)
         .arg("--model-dir")
         .arg(&model)
+        .arg("--laya-url")
+        .arg("http://127.0.0.1:9")
+        .arg("--laya-revision")
+        .arg("rev-test")
         .args(["--from", "2026-11-01", "--until", "2026-11-01T00:01:00Z"])
         .args(["--lag-secs", "0", "--config-dir"])
         .arg(config())
@@ -123,6 +127,48 @@ fn paper_model_signal_requires_a_model_dir() {
 }
 
 #[test]
+fn paper_model_signal_validates_laya_advisor_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let model = model_fixture(&dir.path().join("model"));
+    let base = || {
+        let mut cmd = bin();
+        cmd.args(["paper", "--strategy", "model_signal", "--data-dir"])
+            .arg(&data)
+            .arg("--model-dir")
+            .arg(&model)
+            .args(["--from", "2026-11-01", "--until", "2026-11-01T00:01:00Z"])
+            .args(["--lag-secs", "0", "--config-dir"])
+            .arg(config());
+        cmd
+    };
+
+    let no_revision = base()
+        .arg("--laya-url")
+        .arg("http://127.0.0.1:9")
+        .output()
+        .unwrap();
+    assert!(!no_revision.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_revision.stderr).contains("--laya-url needs --laya-revision"),
+        "{}",
+        String::from_utf8_lossy(&no_revision.stderr)
+    );
+
+    let bad_url = base()
+        .args(["--laya-url", "ftp://127.0.0.1:9", "--laya-revision", "rev"])
+        .output()
+        .unwrap();
+    assert!(!bad_url.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_url.stderr).contains("must start with http://"),
+        "{}",
+        String::from_utf8_lossy(&bad_url.stderr)
+    );
+}
+
+#[test]
 fn paper_compare_model_signal_uses_the_model_dir() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
@@ -160,6 +206,10 @@ fn paper_compare_model_signal_uses_the_model_dir() {
         .arg(&data)
         .arg("--model-dir")
         .arg(&model)
+        .arg("--laya-url")
+        .arg("http://127.0.0.1:9")
+        .arg("--laya-revision")
+        .arg("rev-test")
         .arg("--config-dir")
         .arg(config())
         .output()

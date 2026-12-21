@@ -103,8 +103,11 @@ cryptobot replay --strategy model_signal --from <t> --to <t> --model-dir researc
 The bounded Laya advisor core (`crates/model/src/laya.rs`) renders point-in-time token text and
 features like `research/laya_dataset.py`, caches answers by checkpoint revision and state hash,
 turns timeouts/errors/out-of-range probabilities into `NoOpinion`, and is veto-only when attached
-to `model_signal` (`ModelSignal::with_laya`). Laya was not promoted (`insufficient data`), so no
-checkpoint or ONNX backend is wired into the bot config yet; see `.docs/research/laya-evaluation.md`.
+to `model_signal` (`ModelSignal::with_laya`). `replay`, `paper` and `paper-compare` accept
+`--laya-url`, `--laya-revision`, `--laya-timeout-ms` and `--laya-min-win-probability` for a local
+`laya-serve` HTTP backend (`POST /v1/systemone`). Laya was not promoted (`insufficient data`), so
+no fine-tuned checkpoint or in-process `laya-rust`/ONNX backend is wired yet; see
+`.docs/research/laya-evaluation.md` and `.docs/research/rust-port.md`.
 
 ## Paper trading
 

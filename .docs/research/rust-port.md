@@ -18,24 +18,37 @@ mode and to bring Laya into Rust under bounded, veto-only authority.
 - **Veto-only integration:** `ModelSignal::with_laya` checks the rendered state only after the
   numeric model already wants to buy; a low Laya probability removes the signal, a high score
   cannot create a buy, and failures/timeouts keep the numeric decision. Identity and config hash
-  include the checkpoint revision and threshold.
+  include checkpoint revision, timeout, backend identity and threshold.
+- **Local Laya HTTP backend:** `LayaHttpBackend` posts the fixed outcome question to a local
+  `laya-serve` process at `POST /v1/systemone`, validates the base URL (plain http, no
+  credentials/query/fragment), applies the call timeout and reads
+  `answers.outcome.probabilities.win`. Transport, HTTP and malformed-response errors become
+  `NoOpinion`.
+- **Bot flags:** `replay`, `paper` and `paper-compare` accept `--laya-url`, `--laya-revision`,
+  `--laya-timeout-ms` (default 1000) and `--laya-min-win-probability` (default 0.5). Missing
+  revision or bad URL is refused; non-`model_signal` strategies ignore the flags.
+
+## Backend decision recorded
+
+The first step chose the **local HTTP** path rather than in-process `laya-rust`/ONNX because
+there is no promoted fine-tuned checkpoint or Python parity fixture to export and verify yet
+(gate: 6/5,000 trainable items with text). The HTTP server is expected local and unauthenticated;
+`laya-serve`'s `/v1/systemone` wire shape is exercised by a local fake server in tests.
 
 ## Safety and evidence
 
 - Tests cover Python-parity state formatting, cache hits and per-revision keys, timeout and
   failure fallback, threshold edge, numeric hold never approved by Laya, point-in-time state
-  contents and paper CLI model status/compare wiring.
+  contents, HTTP protocol/error mapping and paper CLI model/Laya flag wiring.
 - No risk limit was changed; Laya can only veto and no live code path is involved.
 - Offline evaluations remain: Laya `insufficient data` (gate 6/5,000 trainable items with text)
   and strategy overall `insufficient data`; no promotion is claimed.
 
 ## Not done yet / next steps
 
-- No `laya-rust`/ONNX backend adapter or promoted checkpoint is wired: there is no fine-tuned
-  checkpoint or Python parity fixture to validate against, and the Laya gate has not passed.
-  A `LayaBackend` implementation (in-process ONNX via `laya-onnx` once a checkpoint exists, or a
-  local HTTP adapter) plus bot config/CLI flags (`--laya-dir`, revision, timeout, veto threshold)
-  is the next slice once that checkpoint or an explicit backend choice is available.
+- No in-process `laya-rust`/ONNX adapter or promoted checkpoint is wired: there is no
+  fine-tuned checkpoint or parity fixture yet. Once a checkpoint exists, export it and add an
+  in-process backend behind the same `LayaBackend` trait, with Python-parity tests.
 - No persistent/offline answer cache file; the in-memory cache makes repeated in-process states
   deterministic, and replay of a new checkpoint needs a recorded answer fixture.
 - The model signal remains unpromoted; the Rust port is infrastructure only, not a go-live
