@@ -8,6 +8,10 @@ pub trait Strategy {
     fn name(&self) -> &str;
     fn version(&self) -> &str;
     fn on_event(&mut self, ctx: &Context, book: &PositionBook, event: &Event) -> Vec<OrderIntent>;
+    /// Identifier of a model behind the strategy, for status and audit; `None` for rules.
+    fn model_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A pair a gate wants bought, with the reason the intent will carry.
@@ -25,4 +29,8 @@ pub trait EntryGate {
     fn identity(&self) -> String;
     /// Pairs to buy on `event`, which `ctx` has already seen. May hold state.
     fn entries(&mut self, ctx: &Context, event: &Event) -> Vec<EntrySignal>;
+    /// Model identifier of a model-backed gate, for status and audit.
+    fn model_id(&self) -> Option<&str> {
+        None
+    }
 }

@@ -8,6 +8,7 @@
 use bot_core::features::{DecisionClock, FeatureSet};
 use bot_core::{Context, EntryGate, EntrySignal, Event};
 
+use crate::laya::{LayaVeto, render_state};
 use crate::onnx::{ModelCard, OnnxModel};
 
 /// Thresholds and the list of features that must be present, from `config/strategies.toml`.
@@ -150,6 +151,7 @@ pub struct ModelSignal {
     scorer: Scorer,
     features: FeatureSet,
     clock: DecisionClock,
+    laya: Option<LayaVeto>,
 }
 
 impl ModelSignal {
@@ -167,21 +169,45 @@ impl ModelSignal {
             scorer,
             features,
             clock,
+            laya: None,
         })
+    }
+
+    /// Adds a veto-only Laya advisor: it can remove a numeric buy, never add one.
+    pub fn with_laya(mut self, laya: LayaVeto) -> Self {
+        self.laya = Some(laya);
+        self
+    }
+
+    pub fn laya(&self) -> Option<&LayaVeto> {
+        self.laya.as_ref()
     }
 }
 
 impl EntryGate for ModelSignal {
     fn identity(&self) -> String {
         let (card, cfg) = (self.scorer.card(), self.scorer.config());
+        let laya = match &self.laya {
+            Some(veto) => format!(
+                " laya={} min_win_probability={}",
+                veto.advisor().revision(),
+                veto.min_win_probability()
+            ),
+            None => " laya=none".into(),
+        };
         format!(
-            "model={} manifest={} min_probability={} min_expected_value_bnb={} required={:?}",
+            "model={} manifest={} min_probability={} min_expected_value_bnb={} required={:?}{}",
             card.model_id,
             card.feature_manifest_sha256,
             cfg.min_probability,
             cfg.min_expected_value_bnb,
-            cfg.required_features
+            cfg.required_features,
+            laya
         )
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.scorer.card().model_id)
     }
 
     fn entries(&mut self, ctx: &Context, event: &Event) -> Vec<EntrySignal> {
@@ -197,18 +223,38 @@ impl EntryGate for ModelSignal {
             } = self.scorer.assess(&values)
             {
                 let (card, cfg) = (self.scorer.card(), self.scorer.config());
+                let mut reason = format!(
+                    "model_signal model={} manifest={} age_index={} probability={probability:.6} \
+                     min_probability={} expected_value_bnb={expected_value_bnb:.9} \
+                     min_expected_value_bnb={}",
+                    card.model_id,
+                    card.feature_manifest_sha256,
+                    point.age_index,
+                    cfg.min_probability,
+                    cfg.min_expected_value_bnb
+                );
+                if let Some(veto) = &self.laya {
+                    let names = self.features.manifest().names();
+                    let features: Vec<(&str, Option<f64>)> =
+                        names.zip(values.iter().copied()).collect();
+                    let snapshot = state.snapshot();
+                    let state_text = render_state(
+                        snapshot.map(|s| s.name.as_str()),
+                        snapshot.map(|s| s.symbol.as_str()),
+                        &point.pair,
+                        point.age_index,
+                        &features,
+                    );
+                    let outcome = veto.check(&state_text);
+                    if outcome.is_veto() {
+                        continue;
+                    }
+                    reason.push(' ');
+                    reason.push_str(&outcome.describe());
+                }
                 out.push(EntrySignal {
                     pair: point.pair,
-                    reason: format!(
-                        "model_signal model={} manifest={} age_index={} probability={probability:.6} \
-                         min_probability={} expected_value_bnb={expected_value_bnb:.9} \
-                         min_expected_value_bnb={}",
-                        card.model_id,
-                        card.feature_manifest_sha256,
-                        point.age_index,
-                        cfg.min_probability,
-                        cfg.min_expected_value_bnb
-                    ),
+                    reason,
                 });
             }
         }

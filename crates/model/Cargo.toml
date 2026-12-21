@@ -14,6 +14,7 @@ bot-core = { path = "../core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
+unicode-general-category = "1.1.0"
 # Pure Rust ONNX runtime: `ort` downloads a prebuilt native library at build time.
 tract-onnx = "0.23.11"
 

@@ -246,6 +246,10 @@ impl Strategy for NewPair {
         self.id.version
     }
 
+    fn model_id(&self) -> Option<&str> {
+        self.gate.as_ref().and_then(|gate| gate.model_id())
+    }
+
     fn on_event(&mut self, ctx: &Context, book: &PositionBook, event: &Event) -> Vec<OrderIntent> {
         if !matches!(event, Event::Tick { .. }) {
             return Vec::new();
