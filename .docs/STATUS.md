@@ -1,9 +1,9 @@
 ---
-state: em andamento
-next_step: "Plan 4 live-gate: fork test (needs anvil, operator ok to install Foundry) and 14 days / 100 trades of paper (started 2026-11-29); plan 3 retrain, laya-evaluation and holdout-verdict once snapshot data exists"
-blocker: "Plan 3 waits for data: >= 5,000 win/loss/unsellable items with token snapshots (about one week of collection), then a real holdout period in config/holdout.toml"
-updated: 2026-11-29
-verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+state: awaiting operator decision
+next_step: "awaiting operator decision on Rust port"
+blocker: "No Rust port on current evidence: Laya gate 6/5,000 trainable items with text; survival screen 3/2,186 snapshot-covered validation rows; rerun after snapshots accumulate"
+updated: 2026-12-21
+verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
 ---
 
@@ -11,12 +11,25 @@ owner_repo: ""
 
 ## Current focus
 
-Rust rewrite of the BSC/PancakeSwap new-pair bot. The .NET solution was removed. Four plans run in order:
+Rust rewrite of the BSC/PancakeSwap new-pair bot. The .NET solution was removed.
+`2026-12-21-strategy-study-laya-and-collector-unblock.plan.md` is done: the collector
+is unblocked, flow/buyer features and the dataset text sidecar are shipped, and the
+Laya and strategy evaluations are recorded. Four plans run in order:
 
 1. `done/2026-11-28-rust-foundation-and-market-data.plan.md` — workspace and local data (done; collector runs as `cryptobot-collect.service`)
 2. `done/2026-11-28-faithful-replay-and-baselines.plan.md` — no-lookahead replay and baselines (done)
-3. `2026-11-28-signal-model-and-laya-advisor.plan.md` — numeric model, Laya evaluation, holdout verdict (active)
-4. `2026-11-28-paper-and-live-execution.plan.md` — paper trading, wallet, gated live trading
+3. `done/2026-12-21-strategy-study-laya-and-collector-unblock.plan.md` — collector quorum/delayed-sell fix, flow features, text sidecar, Laya/strategy evaluation (done; awaiting Rust-port decision)
+4. `2026-11-28-paper-and-live-execution.plan.md` — paper trading, wallet, gated live trading (pending)
+
+## Latest verdicts (2026-12-21)
+
+| Area | Result |
+|---|---|
+| Collector | `cryptobot-collect` is active on the P1 binary (`e6d5c5b9…`); quorum, deep endpoints and delayed-sell snapshots are live, and `bsc-logs` cursor advanced to `140695655` with no canary/range-fail loop. |
+| Data readiness | Dataset `22a347e6eb175c9dfd5b7a71815f954769bb002fd1674329154cf9968cb5d0e0`: 100,331 rows, 3,211 trainable items; snapshot-only features 99.6% missing; only 3 of 2,186 trainable validation rows have complete snapshot coverage. |
+| Laya | **`insufficient data`**: gate counts 6 of 5,000 trainable items with sanitized text (2 win / 1 loss / 3 unsellable); no dry-run, fine-tune or variant comparison was run. |
+| Strategy | **`insufficient data`** overall: H1 survival screen `insufficient data` (sparse snapshots); H2/H3 flow/buyer `not supported` (0 of 3 folds beat baseline on Brier, EV and realized net). Offline evidence only; locked holdout untouched. |
+| Rust port | Not started (`crates/model`, `crates/strategies`, `crates/bot`, `laya-rust`/ONNX unchanged); awaiting operator decision. |
 
 ## Open cards
 
