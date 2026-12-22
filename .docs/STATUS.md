@@ -39,6 +39,7 @@ Offline simulation only; locked holdout untouched, no fork or live test.
 |---|---|
 | New coins (`model_signal` retrained, 29 days) | **`not established`**: out of sample +1.16 mBNB per 10 mBNB buy [+0.78, +1.53] over 1,456 attempts, but it fails the cost rule (20-block latency, 5% extra slippage, 20% tax), and 1,438 of the 1,456 bought pairs lose over 80% of liquidity within an hour. Details: `research/newcoins-scenarios.md`. |
 | Day trade (60-minute model, Binance pairs) | **no edge**: -28.6 bps per trade [-41.0, -14.5] over 601 trades. Details: `research/daytrade-scenarios.md`. |
+| Day by day (new model each day, 2026-12-01 to 12-21, 40-block delay, risk engine on) | **positive in simulation**: +1.93 mBNB per 10 mBNB buy [+1.41, +2.57] over 327 buys, 15 days up, 1 down, 5 without a trade. Same days as the study above, so not independent evidence. Details: `research/daily-walkforward.md`. |
 
 **Forward paper run (started 2026-12-22, service `cryptobot-paper`):** `model_signal` on data after
 its dataset, simulated fills, 40-block latency instead of 4. Reason: pair events reach the store
