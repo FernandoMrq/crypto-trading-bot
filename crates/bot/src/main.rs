@@ -138,7 +138,7 @@ enum Source {
         /// First Binance month, as YYYY-MM (default: month of the oldest stored kline, else now)
         #[arg(long)]
         binance_from: Option<String>,
-        /// Minutes between Binance tail fetches
+        /// Minutes between fetches of the Binance extra intervals; the main one runs every minute
         #[arg(long, default_value_t = 15)]
         binance_every_min: u64,
     },
@@ -152,7 +152,8 @@ enum Source {
         /// On an empty store, start this many blocks behind the head (capped by probed depth)
         #[arg(long, default_value_t = 0)]
         backfill_blocks: u64,
-        /// Collect up to the current finalized head and exit
+        /// Collect up to the current finalized head and exit; the last few blocks
+        /// (fewer than `canary_min_blocks`) are left to the next run
         #[arg(long)]
         once: bool,
         /// Do not take token snapshots (they run beside the collector, never with --once)
@@ -200,7 +201,7 @@ async fn probed_pool(config: &bsc_pairs::Config) -> Result<RpcPool<ReqwestHttp>,
     let mut pool = RpcPool::new(
         http,
         &config.endpoints,
-        &config.canary_pair,
+        &config.canary_pairs,
         config.canary_min_blocks,
     );
     let rows = pool.probe(&bsc_pairs::ALL_TOPICS).await;

@@ -281,3 +281,58 @@ fn stop_and_resume_set_and_clear_the_flag_and_status_shows_it() {
     let alerts = std::fs::read_to_string(data.join("paper/alerts.log")).unwrap();
     assert!(alerts.contains("kill_switch") && alerts.contains("SET") && alerts.contains("CLEARED"));
 }
+
+#[test]
+fn status_prefers_the_running_run_over_a_stopped_one_with_a_future_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let write = |run_id: &str, state: &str, updated_ms: i64| {
+        let run = data.join("paper").join(run_id);
+        std::fs::create_dir_all(&run).unwrap();
+        let status = serde_json::json!({
+            "mode": "paper", "run_id": run_id, "state": state, "strategy": "no_trade",
+            "strategy_version": "1", "model": "none", "started_ms": 0, "updated_ms": updated_ms,
+            "event_ms": null, "last_row_ms": null, "open_positions": [], "day_start_ms": 0,
+            "today_result_wei": "0",
+        });
+        std::fs::write(run.join("status.json"), status.to_string()).unwrap();
+    };
+    let status = || {
+        ok(&bin()
+            .args(["status", "--data-dir"])
+            .arg(&data)
+            .output()
+            .unwrap())
+    };
+
+    write("9000000000000-no_trade", "stopped", 0);
+    write("1000-no_trade", "running", now);
+    let shown = status();
+    assert!(shown.contains("(running, run 1000-no_trade)"), "{shown}");
+
+    // With nothing running, the newest stopped run is shown.
+    write("1000-no_trade", "stopped", now);
+    let shown = status();
+    assert!(
+        shown.contains("(stopped, run 9000000000000-no_trade)"),
+        "{shown}"
+    );
+
+    // A crashed run still says running; its old status does not hide a newer stopped run.
+    write("1000-no_trade", "running", 0);
+    let shown = status();
+    assert!(
+        shown.contains("(stopped, run 9000000000000-no_trade)"),
+        "{shown}"
+    );
+
+    // Nor does one that crashed under a clock 17 hours ahead hide the live run.
+    write("1000-no_trade", "running", now);
+    write("9500000000000-no_trade", "running", now + 17 * 3_600_000);
+    let shown = status();
+    assert!(shown.contains("(running, run 1000-no_trade)"), "{shown}");
+}

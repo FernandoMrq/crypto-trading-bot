@@ -2,12 +2,19 @@
 
 mod common;
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use bot_core::{
+    Context, ContextConfig, Event, EventFeed, FeedError, OrderIntent, PositionBook, Strategy,
+};
 use common::*;
-use exec::{Alert, AlertSink, Alerter};
+use exec::{Alert, AlertSink, Alerter, KillSwitch, LiveFeed, LiveOptions, PaperOptions, run_paper};
 use serde_json::Value;
-use sim::Outcome;
+use sim::{Outcome, ReplayFeed, ReplayOptions};
+use store::Store;
 
 struct Discard;
 
@@ -174,4 +181,153 @@ fn paper_session_compares_with_a_replay_of_its_span() {
             .iter()
             .any(|d| d.starts_with("replay only: fill"))
     );
+}
+
+const HOUR: i64 = 3600 * SEC;
+
+/// Steps the wall clock back after the first status write, then reads what the next event wrote.
+struct ClockStepsBack {
+    clock: FakeClock,
+    status: std::path::PathBuf,
+    events: u32,
+    seen_updated_ms: Option<i64>,
+}
+
+impl Strategy for ClockStepsBack {
+    fn name(&self) -> &str {
+        "clock_steps_back"
+    }
+
+    fn version(&self) -> &str {
+        "1"
+    }
+
+    fn on_event(&mut self, _: &Context, _: &PositionBook, _: &Event) -> Vec<OrderIntent> {
+        self.events += 1;
+        if self.events == 1 {
+            self.clock.0.set(self.clock.0.get() - 17 * HOUR);
+        } else if self.events == 2 {
+            let text = std::fs::read_to_string(&self.status).unwrap();
+            let status: Value = serde_json::from_str(&text).unwrap();
+            self.seen_updated_ms = status["updated_ms"].as_i64();
+        }
+        Vec::new()
+    }
+}
+
+#[test]
+fn status_is_still_written_after_the_clock_steps_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    write_store(&data);
+    let out = dir.path().join("out");
+    let store = Store::open_read_only(&data).unwrap();
+    let mut feed = ReplayFeed::new(&store, START, END, ReplayOptions::default()).unwrap();
+    let clock = FakeClock(Rc::new(Cell::new(END)));
+    let mut strategy = ClockStepsBack {
+        clock: clock.clone(),
+        status: out.join("status.json"),
+        events: 0,
+        seen_updated_ms: None,
+    };
+    let opts = PaperOptions {
+        run_id: "test".into(),
+        from_ms: START,
+        out_dir: out,
+        kill_switch: KillSwitch::new(&dir.path().join("ctl")),
+        status_every_ms: 2 * SEC,
+        reserve_blocks: 20,
+    };
+
+    run_paper(
+        &mut feed,
+        &mut strategy,
+        risk_config(),
+        &sim_config(),
+        ContextConfig::default(),
+        &opts,
+        &alerter(),
+        &clock,
+    )
+    .unwrap();
+
+    assert_eq!(strategy.seen_updated_ms, Some(END - 17 * HOUR));
+}
+
+/// A feed from `from_ms` whose every read takes `read_ms` of fake time and returns one
+/// tick at the window's end. The list holds the clock at the start of each read.
+fn ticking_feed(
+    clock: &FakeClock,
+    from_ms: i64,
+    read_ms: i64,
+) -> (LiveFeed, Rc<RefCell<Vec<i64>>>) {
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let (time, seen) = (clock.clone(), Rc::clone(&reads));
+    let feed = LiveFeed::new(
+        move |_, to| {
+            seen.borrow_mut().push(time.0.get());
+            time.0.set(time.0.get() + read_ms);
+            Ok(vec![Event::Tick { at_ms: to }])
+        },
+        Box::new(clock.clone()),
+        LiveOptions {
+            from_ms,
+            until_ms: None,
+            lag_ms: 0,
+            poll_ms: 3 * SEC as u64,
+            max_window_ms: 60 * SEC,
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    (feed, reads)
+}
+
+#[test]
+fn live_feed_waits_one_poll_after_each_caught_up_read_and_none_while_catching_up() {
+    let clock = FakeClock(Rc::new(Cell::new(END)));
+    let (mut feed, reads) = ticking_feed(&clock, END - 150 * SEC + 1, 12 * SEC);
+
+    for _ in 0..5 {
+        feed.next().unwrap().unwrap();
+    }
+
+    let at: Vec<i64> = reads.borrow().iter().map(|t| (t - END) / SEC).collect();
+    assert_eq!(at, [0, 12, 24, 39, 54]);
+}
+
+#[test]
+fn live_feed_fails_when_the_clock_steps_back_far() {
+    let clock = FakeClock(Rc::new(Cell::new(END)));
+    let (mut feed, _) = ticking_feed(&clock, END - SEC, 0);
+    feed.next().unwrap().unwrap();
+
+    clock.0.set(END - 17 * HOUR);
+
+    match feed.next() {
+        Some(Err(FeedError::Source(why))) => assert!(why.contains("clock stepped back"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn live_feed_rides_out_a_small_step_back() {
+    let clock = FakeClock(Rc::new(Cell::new(END)));
+    let (mut feed, _) = ticking_feed(&clock, END - SEC, 0);
+    feed.next().unwrap().unwrap();
+
+    clock.0.set(END - 30 * SEC);
+
+    let next = feed.next().unwrap().unwrap();
+    assert!(next.cursor().available_at_ms > END, "{next:?}");
+}
+
+#[test]
+fn live_feed_waits_for_a_start_in_the_future() {
+    let clock = FakeClock(Rc::new(Cell::new(END)));
+    let (mut feed, reads) = ticking_feed(&clock, END + HOUR, 0);
+
+    feed.next().unwrap().unwrap();
+
+    assert!(reads.borrow()[0] >= END + HOUR);
 }

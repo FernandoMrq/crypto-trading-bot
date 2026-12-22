@@ -6,13 +6,17 @@
 //! and the least recently used dates of a table are evicted.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use arrow::record_batch::RecordBatch;
 use bot_core::{Cursor, Table};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::statistics::Statistics;
 
 use crate::manifest::sync_dir;
 use crate::{Result, Store, lock};
@@ -28,6 +32,20 @@ pub trait StoreRow: Sized + Clone + std::fmt::Debug {
 }
 
 pub(crate) const DEFAULT_LOADED_DATES: usize = 3;
+
+/// What the footers of the parts read so far say, by day directory.
+///
+/// shortcut: never evicted, so it grows with every day a process reads; drop old days if a
+/// long run's memory ever matters.
+pub(crate) type PartRanges = HashMap<PathBuf, DayRanges>;
+
+pub(crate) struct DayRanges {
+    /// Birth time of the directory: parts never change, but a rebuild, even by another
+    /// process, recreates the directory and reuses their names.
+    born: SystemTime,
+    /// File name -> first and last `available_at_ms`; `None` when the footer cannot tell.
+    spans: HashMap<OsString, Option<(i64, i64)>>,
+}
 
 pub(crate) struct KeyIndex {
     pub(crate) keep: usize,
@@ -126,13 +144,58 @@ impl Store {
         Ok(())
     }
 
-    /// Reads the date partitions whose directory name passes `keep`.
-    pub(crate) fn read_days<R: StoreRow>(&self, keep: impl Fn(&str) -> bool) -> Result<Vec<R>> {
+    /// Reads the date partitions whose directory name passes `keep`, skipping the parts
+    /// with no `available_at_ms` in `from_ms..=until_ms`. Rows outside it can be returned.
+    pub(crate) fn read_days<R: StoreRow>(
+        &self,
+        keep: impl Fn(&str) -> bool,
+        from_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<R>> {
         let table_dir = self.root.join("tables").join(R::TABLE.as_str());
+        let misses = |span: Option<(i64, i64)>| {
+            span.is_some_and(|(first, last)| last < from_ms || first > until_ms)
+        };
         let mut out = Vec::new();
         for day in subdirs(&table_dir)? {
-            if day.file_name().and_then(|n| n.to_str()).is_some_and(&keep) {
-                read_parts(&day, &mut out)?;
+            if !day.file_name().and_then(|n| n.to_str()).is_some_and(&keep) {
+                continue;
+            }
+            // Without a birth time (unsupported file system) nothing is remembered.
+            let born = std::fs::metadata(&day).and_then(|m| m.created()).ok();
+            // Listed on every read, so parts added since the last one are seen.
+            for part in parts(&day)? {
+                let Some(name) = part.file_name() else {
+                    continue;
+                };
+                let known = born.and_then(|born| {
+                    let ranges = lock(&self.ranges);
+                    let cached = ranges.get(&day).filter(|d| d.born == born)?;
+                    cached.spans.get(name).copied()
+                });
+                if known.is_some_and(misses) {
+                    continue;
+                }
+                let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&part)?)?;
+                if known.is_none() {
+                    let span = time_span(reader.metadata());
+                    if let Some(born) = born {
+                        let empty = || DayRanges {
+                            born,
+                            spans: HashMap::new(),
+                        };
+                        let mut ranges = lock(&self.ranges);
+                        let cached = ranges.entry(day.clone()).or_insert_with(empty);
+                        if cached.born != born {
+                            *cached = empty();
+                        }
+                        cached.spans.insert(name.to_owned(), span);
+                    }
+                    if misses(span) {
+                        continue;
+                    }
+                }
+                read_part(reader, &mut out)?;
             }
         }
         Ok(out)
@@ -141,19 +204,44 @@ impl Store {
     fn read_day<R: StoreRow>(&self, day: &str) -> Result<Vec<R>> {
         let dir = self.root.join("tables").join(R::TABLE.as_str()).join(day);
         let mut out = Vec::new();
-        read_parts(&dir, &mut out)?;
+        for part in parts(&dir)? {
+            read_part(
+                ParquetRecordBatchReaderBuilder::try_new(File::open(part)?)?,
+                &mut out,
+            )?;
+        }
         Ok(out)
     }
 }
 
-fn read_parts<R: StoreRow>(dir: &std::path::Path, out: &mut Vec<R>) -> Result<()> {
-    for part in parts(dir)? {
-        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(part)?)?.build()?;
-        for batch in reader {
-            out.extend(R::from_batch(&batch?)?);
-        }
+fn read_part<R: StoreRow>(
+    reader: ParquetRecordBatchReaderBuilder<File>,
+    out: &mut Vec<R>,
+) -> Result<()> {
+    for batch in reader.build()? {
+        out.extend(R::from_batch(&batch?)?);
     }
     Ok(())
+}
+
+/// From the column statistics of every row group; `None` if one of them has none.
+fn time_span(meta: &ParquetMetaData) -> Option<(i64, i64)> {
+    meta.row_groups()
+        .iter()
+        .map(|group| {
+            let column = group
+                .columns()
+                .iter()
+                .find(|c| c.column_descr().name() == "available_at_ms")?;
+            match column.statistics()? {
+                Statistics::Int64(s) => Some((*s.min_opt()?, *s.max_opt()?)),
+                _ => None,
+            }
+        })
+        .reduce(|a, b| {
+            let ((a, b), (c, d)) = (a?, b?);
+            Some((a.min(c), b.max(d)))
+        })?
 }
 
 fn subdirs(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
@@ -178,7 +266,8 @@ fn list(dir: &std::path::Path, keep: impl Fn(&std::path::Path) -> bool) -> Resul
             paths.push(path);
         }
     }
-    paths.sort();
+    // Siblings: byte order is path order, and comparing by component costs 10 times more.
+    paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     Ok(paths)
 }
 

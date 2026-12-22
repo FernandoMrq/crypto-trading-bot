@@ -32,7 +32,8 @@ pub struct PaperOptions {
     /// Holds `audit.jsonl` and `status.json`.
     pub out_dir: PathBuf,
     pub kill_switch: KillSwitch,
-    /// Minimum wall-clock time between `status.json` writes.
+    /// Minimum wall-clock time between `status.json` writes; a clock that stepped back
+    /// writes at once.
     pub status_every_ms: i64,
     /// How many blocks after a fill the pair's real reserves are written to the audit log.
     pub reserve_blocks: u64,
@@ -351,7 +352,10 @@ impl Observed<'_> {
         if !matches!(event, Event::Tick { .. }) {
             self.last_row_ms = Some(event_ms);
         }
-        if self.clock.now_ms().saturating_sub(self.last_write_ms) >= self.opts.status_every_ms {
+        let now = self.clock.now_ms();
+        if now < self.last_write_ms
+            || now.saturating_sub(self.last_write_ms) >= self.opts.status_every_ms
+        {
             self.write_status("running", book);
         }
     }

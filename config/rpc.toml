@@ -2,15 +2,26 @@
 # role = "logs": must serve topic-only eth_getLogs (no address filter); probed at start,
 #   and excluded from logs when the probe fails.
 # role = "state": chain id, finalized head, eth_call and eth_simulateV1 (token snapshots).
-# Canary rule is a quorum: a range with no canary log is accepted only when a log endpoint
-# from a different operator returns the identical log set for the same range.
-canary_pair = "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae" # WBNB/USDT V2, active every block
-canary_min_blocks = 20
+# A range needs two proofs. Canary: a log from any canary pair shows the node serves our
+# topics; with none, a log endpoint from a different operator must return the identical log
+# set for the same range (quorum). End: the last block asked for must have a log of any
+# contract. Within 20 blocks of the head a range without one is accepted only up to its
+# newest log and the rest is asked for again; farther below the head it goes to the quorum.
+# One canary pair is quiet in about half of 4-block windows, hence the list. Canary logs
+# are never decoded as events.
+canary_pairs = [
+    "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae", # WBNB/USDT V2
+    "0xd367228572ecef90256eff50ff9d854e9966bc0e",
+    "0xcaaf3c41a40103a23eeaa4bba468af3cf5b0e0d8",
+    "0x721548d23f766a38800dd147e5289327cc6f825a",
+]
+# Shorter ranges are not checked, so the follower waits for this many new blocks.
+canary_min_blocks = 4
 track_hours = 72
 cycle_blocks = 40
 backfill_cycle_blocks = 1000
 backfill_concurrency = 1
-loop_sleep_secs = 10
+loop_sleep_secs = 2
 # A range failing on every endpoint is retried with backoff (5 s doubling, 10 min cap) and
 # becomes a gap only after this many seconds; log endpoints are re-probed every reprobe_min.
 gap_after_secs = 21600

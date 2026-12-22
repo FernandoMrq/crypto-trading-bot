@@ -295,7 +295,8 @@ fn pool<'a>(net: &'a Net, urls: &[&str]) -> RpcPool<&'a Net> {
             min_interval_ms: 0,
         })
         .collect();
-    RpcPool::new(net, &eps, "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae", 20)
+    let canaries = ["0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae".to_owned()];
+    RpcPool::new(net, &eps, &canaries, 20)
 }
 
 fn ticking() -> impl Fn() -> i64 {

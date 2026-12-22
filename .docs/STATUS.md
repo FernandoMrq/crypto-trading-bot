@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Review the forward paper run (cryptobot-paper) from 2026-12-27 (5 full days and 30 closed trades); reduce the 14 s data delay only if it survives"
+next_step: "Review the forward paper run (cryptobot-paper) from 2026-12-27 (5 full days and 30 closed trades); meanwhile build the desktop app"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-22
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
@@ -46,6 +46,22 @@ its dataset, simulated fills, 40-block latency instead of 4. Reason: pair events
 14.4 s after the block at the median (25 s at p75, 132 s at p90; 160,947 rows over 3 h, catch-ups
 included), about 32 blocks, and the study's edge was already not distinguishable from zero at 20.
 Review from 2026-12-27, with 5 full days and at least 30 closed trades. Operation: `ops/runbook.md`.
+
+**Data delay cut on 2026-12-22 at 17:01 (-03:00), in the middle of that run.** Same script before
+(2.5 h) and after (1.8 h):
+
+| Measure | Before | After |
+|---|---|---|
+| Pair event delay, median / p90 | 15.4 s / 107.8 s | 3.5 s / 5.1 s |
+| Writes more than 60 s apart | 13 | 0 |
+| 1m candle delay, median | 637 s | 18 s |
+| Token snapshots dropped | 57% | 0% |
+| Snapshots with `sellable=unknown` | 83% | 85% (cause still unknown) |
+| Rate-limit warnings per hour | 4.7 (24 h) | 7 |
+
+The restarted paper run repeated all 79 earlier decisions exactly. `latency_blocks` stays at 40
+until the review. More snapshots now arrive, so the share of buys with a known tax can change from
+this date: compare the days before and after it separately.
 
 ## Open cards
 

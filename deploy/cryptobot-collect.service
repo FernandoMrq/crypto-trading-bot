@@ -18,6 +18,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# A wrong boot clock stamps rows with the wrong time: wait up to 5 minutes for NTP, then start anyway.
+ExecStartPre=/bin/sh -c 'timeout 300 sh -c "until timedatectl show -p NTPSynchronized --value | grep -qx yes; do sleep 5; done" || echo "clock not synchronized after 5 minutes, starting anyway"'
+TimeoutStartSec=360
 ExecStart=%h/.local/share/cryptobot/bin/cryptobot collect run --rpc-config %h/.local/share/cryptobot/rpc.toml --binance-config %h/.local/share/cryptobot/binance-symbols.toml --data-dir %h/.local/share/cryptobot
 Restart=on-failure
 RestartSec=30

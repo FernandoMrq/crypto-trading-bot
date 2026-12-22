@@ -6,7 +6,11 @@
 //! version at read time belongs to a later plan, not to this collector.
 //!
 //! Time ranges are half-open `[from_ms, to_ms)`, in milliseconds.
+//!
+//! The run shares a task with the chain follower, so storing a segment parses it on a
+//! blocking thread and yields after each day of bars.
 
+use std::collections::HashSet;
 use std::io::Read;
 
 use bot_core::{Cursor, Gap, Kline, KlineSource, Table};
@@ -202,12 +206,29 @@ pub async fn collect_binance<H: HttpGet>(
         series.push((e.interval.as_str(), from));
     }
     let mut summary = Summary::default();
+    // One pass over the manifest for the run; one per archive would stall the other collectors.
+    let mut archived: HashSet<String> = store.with_entries(|entries| {
+        entries
+            .iter()
+            .filter(|e| e.source == SOURCE && e.kind == KIND_ARCHIVE)
+            .filter_map(|e| e.source_revision.clone())
+            .collect()
+    });
     for (interval, from_month) in series {
         let step = interval_ms(interval)
             .ok_or_else(|| CollectError::Config(format!("unsupported interval {interval}")))?;
         for symbol in &config.symbols {
             for archive in plan_archives(symbol, interval, from_month, until_ms) {
-                fetch_archive(store, http, &archive, interval, until_ms, &mut summary).await?;
+                fetch_archive(
+                    store,
+                    http,
+                    &archive,
+                    interval,
+                    until_ms,
+                    &mut archived,
+                    &mut summary,
+                )
+                .await?;
             }
             let floor = month_start_ms(from_month.0, from_month.1);
             collect_tail(
@@ -232,14 +253,10 @@ async fn fetch_archive<H: HttpGet>(
     a: &Archive,
     interval: &str,
     now_ms: i64,
+    archived: &mut HashSet<String>,
     summary: &mut Summary,
 ) -> Result<()> {
-    let present = store.segments().iter().any(|e| {
-        e.source == SOURCE
-            && e.kind == KIND_ARCHIVE
-            && e.source_revision.as_deref() == Some(a.file.as_str())
-    });
-    if present {
+    if archived.contains(&a.file) {
         summary.skipped += 1;
         return Ok(());
     }
@@ -253,13 +270,15 @@ async fn fetch_archive<H: HttpGet>(
                 retrieved_at_ms: now_ms,
                 source_revision: Some(a.file.clone()),
             };
-            ingest(store, summary, meta, &zip)?;
+            ingest(store, summary, meta, zip).await?;
+            archived.insert(a.file.clone());
             summary.fetched += 1;
         }
         Err(reason) => {
             record_gap(
                 store, summary, &a.symbol, interval, a.from_ms, a.to_ms, reason, &a.file, now_ms,
-            )?;
+            )
+            .await?;
         }
     }
     Ok(())
@@ -305,7 +324,7 @@ struct GapSpec {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_gap(
+async fn record_gap(
     store: &Store,
     summary: &mut Summary,
     symbol: &str,
@@ -332,19 +351,32 @@ fn record_gap(
         retrieved_at_ms: now_ms,
         source_revision: Some(revision.to_owned()),
     };
-    ingest(store, summary, meta, &bytes)
+    ingest(store, summary, meta, bytes).await
 }
 
 /// Writes the raw segment, then derives and appends its rows so tables stay current.
-fn ingest(store: &Store, summary: &mut Summary, meta: SegmentMeta, bytes: &[u8]) -> Result<()> {
-    let id = store.write_raw(meta, bytes)?;
+async fn ingest(
+    store: &Store,
+    summary: &mut Summary,
+    meta: SegmentMeta,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    let id = store.write_raw(meta, &bytes)?;
     let entry = store
-        .segments()
-        .into_iter()
-        .find(|e| e.id() == id)
+        .entry(&id)
         .ok_or_else(|| CollectError::Parse("segment missing from manifest".into()))?;
-    let rows = normalize_entry(&entry, bytes)?;
-    summary.rows += store.append(&rows.klines)?;
+    // Unzipping and parsing a monthly 1s file takes seconds.
+    let rows = tokio::task::spawn_blocking(move || normalize_entry(&entry, &bytes))
+        .await
+        .map_err(|e| CollectError::Parse(format!("parser task: {e}")))??;
+    // One append per date partition writes the same parts as a single one.
+    for day in rows
+        .klines
+        .chunk_by(|a, b| a.available_at_ms / DAY_MS == b.available_at_ms / DAY_MS)
+    {
+        summary.rows += store.append(day)?;
+        tokio::task::yield_now().await;
+    }
     summary.gaps += store.append(&rows.gaps)?;
     Ok(())
 }
@@ -362,16 +394,18 @@ async fn collect_tail<H: HttpGet>(
 ) -> Result<()> {
     let prefix = format!("{symbol}-{interval}-");
     let covered = store
-        .segments()
-        .iter()
-        .filter(|e| e.source == SOURCE && (e.kind == KIND_ARCHIVE || e.kind == KIND_REST))
-        .filter(|e| {
-            e.source_revision
-                .as_deref()
-                .is_some_and(|r| r.starts_with(&prefix))
+        .with_entries(|entries| {
+            entries
+                .iter()
+                .filter(|e| e.source == SOURCE && (e.kind == KIND_ARCHIVE || e.kind == KIND_REST))
+                .filter(|e| {
+                    e.source_revision
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(&prefix))
+                })
+                .map(|e| e.cursor_to.available_at_ms)
+                .max()
         })
-        .map(|e| e.cursor_to.available_at_ms)
-        .max()
         .unwrap_or(floor_ms);
     // Bars opening before `end` have closed by `until_ms`.
     let end = until_ms.div_euclid(step) * step;
@@ -424,14 +458,15 @@ async fn collect_tail<H: HttpGet>(
             source_revision: Some(format!("{prefix}rest-{covered}")),
         };
         let bytes = serde_json::to_vec(&bars).map_err(|e| CollectError::Parse(e.to_string()))?;
-        ingest(store, summary, meta, &bytes)?;
+        ingest(store, summary, meta, bytes).await?;
         summary.fetched += 1;
     }
     if let Some(reason) = failure {
         let revision = format!("{prefix}rest-{start}");
         record_gap(
             store, summary, symbol, interval, start, end, reason, &revision, until_ms,
-        )?;
+        )
+        .await?;
     }
     Ok(())
 }

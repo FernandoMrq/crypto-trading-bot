@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use bot_core::{Amount, Cursor, Gap, Pair, PairEvent, PairEventKind, Table};
 use collect::bsc_pairs::{
-    self, ALL_TOPICS, BscNormalizer, Config, KIND_GAP, KIND_LOGS, Options, SOURCE, Summary,
-    collect_bsc,
+    self, ALL_TOPICS, BscNormalizer, Config, CycleReport, KIND_GAP, KIND_LOGS, Options, SOURCE,
+    Summary, collect_bsc,
 };
 use collect::http::{HttpPost, HttpResponse};
 use collect::rpc_pool::{RpcPool, probe_table};
@@ -27,6 +28,7 @@ const A: &str = "https://a.test";
 const B: &str = "https://b.test";
 const STATE: &str = "https://s.test";
 const NO_TOPIC: &str = "https://n.test";
+const SECOND_CANARY: &str = "0xd367228572ecef90256eff50ff9d854e9966bc0e";
 
 fn fixture(name: &str) -> Vec<Value> {
     let bytes = std::fs::read(format!(
@@ -64,6 +66,12 @@ struct Behavior {
     max_range: Option<u64>,
     range_msg: &'static str,
     depth: u64,
+    /// The canary pair this node shows activity of.
+    canary: &'static str,
+    /// Blocks the node is behind the head; it answers with the logs it has.
+    lag: u64,
+    /// A node behind the requested end answers with a "range" error instead.
+    ahead_errors: bool,
 }
 
 impl Default for Behavior {
@@ -78,6 +86,9 @@ impl Default for Behavior {
             max_range: None,
             range_msg: "query exceeds max block range 10000",
             depth: u64::MAX,
+            canary: CANARY,
+            lag: 0,
+            ahead_errors: false,
         }
     }
 }
@@ -87,6 +98,8 @@ struct Net {
     head: Mutex<u64>,
     behaviors: Mutex<HashMap<String, Behavior>>,
     log_calls: Mutex<Vec<(String, u64)>>,
+    /// Blocks of the chain without a single log.
+    silent: Mutex<Vec<u64>>,
 }
 
 impl Net {
@@ -133,6 +146,7 @@ impl Net {
             head: Mutex::new(FULL_HEAD),
             behaviors: Mutex::new(behaviors),
             log_calls: Mutex::new(Vec::new()),
+            silent: Mutex::new(Vec::new()),
         }
     }
 
@@ -148,9 +162,9 @@ impl Net {
         json!({"number": format!("{n:#x}"), "timestamp": format!("{:#x}", block_ts(n))})
     }
 
-    fn canary_log(block: u64) -> Value {
+    fn canary_log(block: u64, address: &str) -> Value {
         json!({
-            "address": CANARY, "topics": [bsc_pairs::TOPIC_SYNC],
+            "address": address, "topics": [bsc_pairs::TOPIC_SYNC],
             "data": format!("0x{}", "00".repeat(64)),
             "blockHash": format!("0x{block:064x}"), "blockNumber": format!("{block:#x}"),
             "blockTimestamp": format!("{:#x}", block_ts(block)),
@@ -180,9 +194,14 @@ impl Net {
             return Err(b.range_msg.to_owned());
         }
         let head = *self.head.lock().unwrap();
+        let tip = head.saturating_sub(b.lag);
+        if b.ahead_errors && to > tip {
+            return Err("block range extends beyond head block".into());
+        }
         if b.empty || head + 15 - to > b.depth {
             return Ok(json!([]));
         }
+        let to = to.min(tip);
         let topics: Vec<&str> = filter["topics"][0]
             .as_array()
             .unwrap()
@@ -200,10 +219,23 @@ impl Net {
             out.extend(
                 (from..=to)
                     .filter(|n| n % 2 == 0)
-                    .map(Net::canary_log)
+                    .map(|n| Net::canary_log(n, b.canary))
                     .filter(wanted),
             );
         }
+        // Like the real chain, nearly every block has a log of some unrelated contract.
+        out.extend(
+            (from..=to)
+                .map(|n| {
+                    let mut filler =
+                        Net::canary_log(n, "0x4444444444444444444444444444444444444444");
+                    filler["logIndex"] = json!("0xffe");
+                    filler
+                })
+                .filter(wanted),
+        );
+        let silent = self.silent.lock().unwrap();
+        out.retain(|l| !silent.contains(&block_of(l)));
         if b.reverse {
             out.reverse();
         }
@@ -217,7 +249,7 @@ impl Net {
         let err =
             |m: &str| json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": m}});
         let params = &req["params"];
-        let body = match req["method"].as_str().unwrap() {
+        let body = match req["method"].as_str().unwrap_or_default() {
             "eth_chainId" => ok(json!(b.chain_id)),
             "eth_blockNumber" => ok(json!(format!("{:#x}", head + 15))),
             "eth_getBlockByNumber" => match params[0].as_str().unwrap() {
@@ -271,7 +303,12 @@ async fn collect_with(
     backfill: u64,
     probe: bool,
 ) -> Result<Summary> {
-    let mut pool = RpcPool::new(net, &cfg.endpoints, &cfg.canary_pair, cfg.canary_min_blocks);
+    let mut pool = RpcPool::new(
+        net,
+        &cfg.endpoints,
+        &cfg.canary_pairs,
+        cfg.canary_min_blocks,
+    );
     if probe {
         pool.probe(&ALL_TOPICS).await;
     }
@@ -843,7 +880,7 @@ async fn probe_drops_foreign_chains_and_excludes_endpoints_without_topic_support
     let mut pool = RpcPool::new(
         &net,
         &cfg.endpoints,
-        &cfg.canary_pair,
+        &cfg.canary_pairs,
         cfg.canary_min_blocks,
     );
     let rows = pool.probe(&ALL_TOPICS).await;
@@ -872,7 +909,7 @@ async fn probe_measures_the_50_block_tier() {
     let mut pool = RpcPool::new(
         &net,
         &cfg.endpoints,
-        &cfg.canary_pair,
+        &cfg.canary_pairs,
         cfg.canary_min_blocks,
     );
     let rows = pool.probe(&ALL_TOPICS).await;
@@ -940,7 +977,7 @@ async fn new_wbnb_pairs_are_announced_once_their_cycle_is_stored() {
     let mut pool = RpcPool::new(
         &net,
         &cfg.endpoints,
-        &cfg.canary_pair,
+        &cfg.canary_pairs,
         cfg.canary_min_blocks,
     );
     pool.probe(&ALL_TOPICS).await;
@@ -1029,7 +1066,7 @@ async fn flaky_depth_probe_does_not_jump_or_gap_on_resume() {
     let mut pool = RpcPool::new(
         &net,
         &cfg.endpoints,
-        &cfg.canary_pair,
+        &cfg.canary_pairs,
         cfg.canary_min_blocks,
     );
     pool.probe(&ALL_TOPICS).await;
@@ -1098,7 +1135,7 @@ async fn outage_longer_than_gap_after_records_exactly_one_gap() {
     let pool = RpcPool::new(
         &net,
         &cfg.endpoints,
-        &cfg.canary_pair,
+        &cfg.canary_pairs,
         cfg.canary_min_blocks,
     );
     let stop = AtomicBool::new(false);
@@ -1124,7 +1161,7 @@ async fn reprobe_restores_an_endpoint_a_bad_probe_sidelined() {
     let mut pool = RpcPool::new(
         &net,
         &cfg.endpoints,
-        &cfg.canary_pair,
+        &cfg.canary_pairs,
         cfg.canary_min_blocks,
     );
     pool.probe(&ALL_TOPICS).await;
@@ -1150,7 +1187,7 @@ async fn killed_collector_restarts_without_duplicates_or_holes() {
     let pool = RpcPool::new(
         &killer,
         &cfg.endpoints,
-        &cfg.canary_pair,
+        &cfg.canary_pairs,
         cfg.canary_min_blocks,
     );
     let killed = tokio::time::timeout(
@@ -1211,4 +1248,637 @@ async fn killed_collector_restarts_without_duplicates_or_holes() {
     let again = collect(&store, &net, backfill, false).await;
     assert_eq!(again.cycles, 0);
     assert_eq!(hashes(&store), baseline);
+}
+
+// ---- cadence: short ranges near the head, and a Binance run beside the follower ----
+
+fn cfg_short() -> Config {
+    config_with(
+        "gap_after_secs = 0\ncanary_min_blocks = 4\nloop_sleep_secs = 2",
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    )
+}
+
+fn logged_ranges(net: &Net) -> Vec<u64> {
+    net.log_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, n)| *n)
+        .collect()
+}
+
+/// Follows the head (`once: false`) while `driver` moves the fake chain.
+async fn follow(cfg: &Config, store: &Store, net: &Net, driver: impl Future<Output = ()>) {
+    let pool = RpcPool::new(
+        net,
+        &cfg.endpoints,
+        &cfg.canary_pairs,
+        cfg.canary_min_blocks,
+    );
+    let stop = AtomicBool::new(false);
+    let opts = Options::default();
+    let mut on_cycle = |_: &CycleReport| {};
+    let following = collect_bsc(store, &pool, cfg, &opts, &stop, &mut on_cycle);
+    let driving = async {
+        driver.await;
+        stop.store(true, Ordering::Relaxed);
+    };
+    let (summary, ()) = tokio::join!(following, driving);
+    summary.unwrap();
+}
+
+async fn secs(n: u64) {
+    tokio::time::sleep(Duration::from_secs(n)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn near_the_head_the_follower_waits_for_the_minimum_blocks() {
+    let cfg = cfg_short();
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.set_head(SPLIT_HEAD);
+    collect_with_cfg(&cfg, &store, &net, SPLIT_HEAD - FIRST_BLOCK).await;
+    net.log_calls.lock().unwrap().clear();
+
+    follow(&cfg, &store, &net, async {
+        net.set_head(SPLIT_HEAD + 2);
+        secs(5).await;
+        assert_eq!(logged_ranges(&net), Vec::<u64>::new(), "asked too early");
+        net.set_head(SPLIT_HEAD + 4);
+        secs(5).await;
+    })
+    .await;
+
+    assert_eq!(logged_ranges(&net), vec![4]);
+    assert_covered(&store, FIRST_BLOCK, SPLIT_HEAD + 4);
+}
+
+// ---- nodes behind the head: a canary log does not prove the end of a range ----
+
+/// Block ranges of the accepted requests, in order.
+fn accepted(store: &Store) -> Vec<(u64, u64, Value)> {
+    let mut out: Vec<(u64, u64, Value)> = store
+        .segments()
+        .iter()
+        .filter(|e| e.kind == KIND_LOGS)
+        .flat_map(|e| {
+            let doc: Value = serde_json::from_slice(&store.read_raw(&e.id()).unwrap()).unwrap();
+            doc["requests"].as_array().unwrap().clone()
+        })
+        .filter(|r| r["accepted"] == true)
+        .map(|r| {
+            let n = |k: &str| r[k].as_u64().unwrap();
+            (n("from_block"), n("to_block"), r.clone())
+        })
+        .collect();
+    out.sort_by_key(|r| r.0);
+    out
+}
+
+/// Every block of `[from, to]` is in exactly one accepted request, and nothing beyond.
+fn assert_covered(store: &Store, from: u64, to: u64) {
+    let ranges = accepted(store);
+    let mut next = from;
+    for (f, t, _) in &ranges {
+        assert_eq!(*f, next, "hole or overlap at {next}");
+        next = t + 1;
+    }
+    assert_eq!(next, to + 1, "covered up to the wrong block");
+    assert_contiguous(store);
+}
+
+/// The last block with a log of the tracked pair: what a lagging node would drop.
+fn last_event_block(net: &Net) -> u64 {
+    net.logs
+        .iter()
+        .filter(|l| l["address"] == WBNB_PAIR)
+        .map(block_of)
+        .max()
+        .unwrap()
+}
+
+fn cfg_lag() -> Config {
+    config_with(
+        "canary_min_blocks = 4\nloop_sleep_secs = 2",
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_behind_the_head_loses_nothing_once_it_catches_up() {
+    let top = last_event_block(&Net::new(false));
+    let expected = baseline_hashes(top + 4).await;
+    for lag in 1..=3 {
+        let (_d, store) = open();
+        let net = Net::new(false);
+        net.set_head(top - 4);
+        collect_with_cfg(&cfg_lag(), &store, &net, top - 4 - FIRST_BLOCK).await;
+        net.set_head(top);
+        for u in [A, B] {
+            net.tune(u, |b| b.lag = lag);
+        }
+        follow(&cfg_lag(), &store, &net, async {
+            secs(1).await;
+            assert_covered(&store, FIRST_BLOCK, top - lag);
+            for u in [A, B] {
+                net.tune(u, |b| b.lag = 0);
+            }
+            net.set_head(top + 4);
+            secs(10).await;
+        })
+        .await;
+        assert_covered(&store, FIRST_BLOCK, top + 4);
+        assert!(all::<Gap>(&store).is_empty(), "lag {lag}");
+        assert_eq!(hashes(&store), expected, "lag {lag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_operators_that_both_lag_never_store_no_events() {
+    let top = last_event_block(&Net::new(false));
+    let expected = baseline_hashes(top).await;
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.set_head(top - 4);
+    collect_with_cfg(&cfg_lag(), &store, &net, top - 4 - FIRST_BLOCK).await;
+    net.set_head(top);
+    for u in [A, B] {
+        net.tune(u, |b| b.lag = 6);
+    }
+    let before = store.segments().len();
+    follow(&cfg_lag(), &store, &net, async {
+        secs(1).await;
+        assert_eq!(store.segments().len(), before, "an empty answer was stored");
+        for u in [A, B] {
+            net.tune(u, |b| b.lag = 0);
+        }
+        secs(10).await;
+    })
+    .await;
+    assert_covered(&store, FIRST_BLOCK, top);
+    assert_eq!(hashes(&store), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_stays_behind_makes_a_gap_only_after_gap_after_secs() {
+    let cfg = config_with(
+        "gap_after_secs = 60\ncanary_min_blocks = 4\nloop_sleep_secs = 2",
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    );
+    let (_d, store) = open();
+    let net = Net::new(false);
+    for u in [A, B] {
+        net.tune(u, |b| b.lag = 10);
+    }
+    follow(&cfg, &store, &net, async {
+        secs(50).await;
+        assert!(store.segments().is_empty(), "stored before gap_after_secs");
+        secs(700).await;
+    })
+    .await;
+    let gaps = all::<Gap>(&store);
+    assert_eq!(gaps[0].from_block, Some(FULL_HEAD - 3), "{gaps:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stall_timer_keeps_its_start_while_the_head_moves() {
+    let cfg = config_with(
+        "gap_after_secs = 60\ncanary_min_blocks = 4\nloop_sleep_secs = 2",
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    );
+    let (_d, store) = open();
+    let net = Net::new(false);
+    for u in [A, B] {
+        net.tune(u, |b| b.logs_fail = true);
+    }
+    follow(&cfg, &store, &net, async {
+        for step in 1..=5 {
+            secs(10).await;
+            net.set_head(FULL_HEAD + step * 10);
+        }
+        assert!(store.segments().is_empty(), "stored before gap_after_secs");
+        secs(700).await;
+    })
+    .await;
+    let gaps = all::<Gap>(&store);
+    assert_eq!(gaps[0].from_block, Some(FULL_HEAD - 3), "{gaps:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_last_block_does_not_stall_the_follower() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.silent.lock().unwrap().push(FULL_HEAD);
+    follow(&cfg_lag(), &store, &net, async {
+        secs(1).await;
+        assert_covered(&store, FULL_HEAD - 3, FULL_HEAD - 1);
+        net.set_head(FULL_HEAD + 4);
+        secs(10).await;
+    })
+    .await;
+    assert_covered(&store, FULL_HEAD - 3, FULL_HEAD + 4);
+    assert!(all::<Gap>(&store).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_range_is_retried_against_a_new_head() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.set_head(FULL_HEAD - 9);
+    collect_with_cfg(&cfg_lag(), &store, &net, 0).await;
+    net.set_head(FULL_HEAD);
+    for u in [A, B] {
+        net.tune(u, |b| b.max_range = Some(5));
+    }
+    // The split of the 9 new blocks ends an inner piece on a block without logs.
+    net.silent.lock().unwrap().push(FULL_HEAD - 4);
+    follow(&cfg_lag(), &store, &net, async {
+        secs(1).await;
+        net.set_head(FULL_HEAD + 6);
+        secs(60).await;
+    })
+    .await;
+    assert_covered(&store, FULL_HEAD - 12, FULL_HEAD + 6);
+    assert!(all::<Gap>(&store).is_empty());
+}
+
+#[tokio::test]
+async fn an_inner_piece_near_the_head_is_not_trimmed() {
+    let top = last_event_block(&Net::new(false));
+    let expected = baseline_hashes(top).await;
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.set_head(top - 9);
+    collect_with_cfg(&cfg_lag(), &store, &net, top - 9 - FIRST_BLOCK).await;
+    net.set_head(top);
+    net.tune(A, |b| {
+        b.max_range = Some(5);
+        b.lag = 6;
+    });
+    collect_with_cfg(&cfg_lag(), &store, &net, 0).await;
+    assert_covered(&store, FIRST_BLOCK, top);
+    assert_eq!(hashes(&store), expected);
+    let inner = accepted(&store)
+        .into_iter()
+        .find(|r| (r.0, r.1) == (top - 8, top - 4))
+        .expect("the inner piece is stored whole");
+    assert_eq!(inner.2["endpoint"], B);
+}
+
+#[tokio::test]
+async fn far_below_the_head_an_empty_last_block_needs_the_quorum() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.silent.lock().unwrap().push(FULL_HEAD - 61);
+    collect_with_cfg(&cfg_lag(), &store, &net, 100).await;
+    assert_covered(&store, FULL_HEAD - 100, FULL_HEAD);
+    assert!(all::<Gap>(&store).is_empty());
+    let chunk = &accepted(&store)[0];
+    assert_eq!((chunk.0, chunk.1), (FULL_HEAD - 100, FULL_HEAD - 61));
+    assert_eq!(chunk.2["confirmed_by"], B);
+}
+
+#[tokio::test]
+async fn a_run_after_a_trimmed_range_continues_at_the_right_block() {
+    let top = last_event_block(&Net::new(false));
+    let expected = baseline_hashes(top + 2).await;
+    let (dir, store) = open();
+    let net = Net::new(false);
+    net.set_head(top - 4);
+    collect_with_cfg(&cfg_lag(), &store, &net, top - 4 - FIRST_BLOCK).await;
+    net.set_head(top);
+    for u in [A, B] {
+        net.tune(u, |b| b.lag = 2);
+    }
+    collect_with_cfg(&cfg_lag(), &store, &net, 0).await;
+    assert_covered(&store, FIRST_BLOCK, top - 2);
+
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    for u in [A, B] {
+        net.tune(u, |b| b.lag = 0);
+    }
+    net.set_head(top + 2);
+    collect_with_cfg(&cfg_lag(), &store, &net, 0).await;
+    assert_covered(&store, FIRST_BLOCK, top + 2);
+    assert_eq!(hashes(&store), expected);
+}
+
+#[tokio::test]
+async fn once_on_an_empty_store_collects_the_minimum() {
+    let (_d, store) = open();
+    let s = collect_with_cfg(&cfg_lag(), &store, &Net::new(false), 0).await;
+    assert_eq!((s.cycles, s.blocks), (1, 4));
+    assert_covered(&store, FULL_HEAD - 3, FULL_HEAD);
+}
+
+#[tokio::test]
+async fn a_range_error_on_a_short_range_fails_over_instead_of_splitting() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.tune(A, |b| {
+        b.lag = 2;
+        b.ahead_errors = true;
+    });
+    let s = collect_with_cfg(&cfg_short(), &store, &net, 3).await;
+    assert_eq!(s.gaps, 0);
+    assert_eq!(
+        *net.log_calls.lock().unwrap(),
+        vec![(A.to_owned(), 4), (B.to_owned(), 4)]
+    );
+    assert_covered(&store, FULL_HEAD - 3, FULL_HEAD);
+}
+
+#[tokio::test]
+async fn a_backfill_in_parallel_leaves_a_short_remainder_unasked() {
+    let cfg = config_with(
+        "backfill_cycle_blocks = 300\nbackfill_concurrency = 4\ncanary_min_blocks = 4",
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    );
+    let (_d, store) = open();
+    let net = Net::new(false);
+    // Two chunks of 300 and one block left over.
+    let s = collect_with_cfg(&cfg, &store, &net, 600).await;
+    assert_eq!(s.blocks, 600);
+    assert!(logged_ranges(&net).iter().all(|n| *n >= 4));
+    assert_covered(&store, FULL_HEAD - 600, FULL_HEAD - 1);
+}
+
+#[tokio::test]
+async fn old_segments_of_a_pair_that_is_now_a_canary_rebuild_to_the_same_rows() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.set_head(SPLIT_HEAD);
+    collect(&store, &net, SPLIT_HEAD - FIRST_BLOCK, false).await;
+    let before = hashes(&store);
+    assert!(all::<PairEvent>(&store).iter().any(|e| e.pair == WBNB_PAIR));
+
+    let mut cfg = config();
+    cfg.canary_pairs.push(WBNB_PAIR.into());
+    net.set_head(SPLIT_HEAD + 8);
+    collect_with_cfg(&cfg, &store, &net, 0).await;
+    let after = hashes(&store);
+    store.rebuild(&CombinedNormalizer).unwrap();
+    assert_eq!(hashes(&store), after);
+    assert!(
+        all::<PairEvent>(&store)
+            .iter()
+            .any(|e| e.pair == WBNB_PAIR && e.block_number <= SPLIT_HEAD),
+        "old events of {before:?} were dropped"
+    );
+}
+
+#[tokio::test]
+async fn once_leaves_a_tail_below_the_minimum_for_the_next_run() {
+    let cfg = cfg_short();
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.set_head(SPLIT_HEAD);
+    collect_with_cfg(&cfg, &store, &net, SPLIT_HEAD - FIRST_BLOCK).await;
+    let asked = logged_ranges(&net).len();
+
+    net.set_head(SPLIT_HEAD + 3);
+    let short = collect_with_cfg(&cfg, &store, &net, 0).await;
+    assert_eq!(short.cycles, 0);
+    assert_eq!(logged_ranges(&net).len(), asked);
+
+    net.set_head(SPLIT_HEAD + 4);
+    let enough = collect_with_cfg(&cfg, &store, &net, 0).await;
+    assert_eq!((enough.cycles, enough.blocks), (1, 4));
+    assert_contiguous(&store);
+}
+
+#[tokio::test]
+async fn halves_of_a_split_range_need_the_same_proof() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.tune(A, |b| {
+        b.max_range = Some(3);
+        b.no_canary = true;
+    });
+    let cfg = config_with(
+        "gap_after_secs = 0\ncanary_min_blocks = 4",
+        &[(STATE, "state"), (A, "logs")],
+    );
+    let s = collect_with_cfg(&cfg, &store, &net, 4).await;
+    assert!(s.gaps > 0);
+    assert!(
+        all::<Gap>(&store)
+            .iter()
+            .all(|g| g.reason.contains("canary"))
+    );
+    assert!(all::<PairEvent>(&store).is_empty());
+}
+
+struct SlowBinance;
+
+impl collect::http::HttpGet for SlowBinance {
+    async fn get(&self, _url: &str) -> Result<HttpResponse> {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(HttpResponse {
+            status: 404,
+            body: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn chain_cycles_continue_while_binance_is_fetching() {
+    let (_d, store) = open();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let current = collect::binance::month_of_ms(now_ms);
+    for (year, month) in (2019..=current.0).flat_map(|y| (1..=12).map(move |m| (y, m))) {
+        if (year, month) >= current {
+            break;
+        }
+        let file = format!("BNBUSDT-1m-{year:04}-{month:02}.zip");
+        let meta = store::SegmentMeta {
+            source: collect::binance::SOURCE.into(),
+            kind: collect::binance::KIND_ARCHIVE.into(),
+            cursor_from: Cursor::MIN,
+            cursor_to: Cursor::MIN,
+            retrieved_at_ms: 0,
+            source_revision: Some(file.clone()),
+        };
+        store.write_raw(meta, file.as_bytes()).unwrap();
+    }
+    let cfg = cfg_short();
+    let net = Net::new(false);
+    let pool = RpcPool::new(
+        &net,
+        &cfg.endpoints,
+        &cfg.canary_pairs,
+        cfg.canary_min_blocks,
+    );
+    let binance =
+        collect::binance::Config::from_toml("symbols = [\"BNBUSDT\"]\ninterval = \"1m\"").unwrap();
+    let opts = collect::runner::RunOptions {
+        binance_from: Some((2019, 1)),
+        // Enough for a first cycle; every cycle then moves the head past the minimum.
+        backfill_blocks: 10,
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let mut cycles = 0;
+    let started = tokio::time::Instant::now();
+    let r = collect::runner::run_all(
+        &store,
+        &pool,
+        &cfg,
+        &binance,
+        &SlowBinance,
+        &opts,
+        &stop,
+        &mut |_| {
+            cycles += 1;
+            net.set_head(FULL_HEAD + cycles * 10);
+            if cycles == 10 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .await;
+    assert_eq!(r.bsc.unwrap().cycles, 10);
+    assert_eq!(r.binance_runs, 0, "the first Binance run is still waiting");
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+// ---- canary list ----
+
+/// One log endpoint, so a quiet canary has no peer to reach a quorum with.
+fn cfg_alone(extra: &str) -> Config {
+    config_with(
+        &format!("gap_after_secs = 0\n{extra}"),
+        &[(STATE, "state"), (A, "logs")],
+    )
+}
+
+fn requests(store: &Store) -> Vec<Value> {
+    store
+        .segments()
+        .iter()
+        .filter(|e| e.kind == KIND_LOGS)
+        .flat_map(|e| {
+            let doc: Value = serde_json::from_slice(&store.read_raw(&e.id()).unwrap()).unwrap();
+            assert_eq!(doc["canary"], CANARY, "one address per segment, the first");
+            doc["requests"].as_array().unwrap().clone()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_short_range_is_proven_by_any_canary_pair() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.tune(A, |b| b.canary = SECOND_CANARY);
+    let s = collect_with_cfg(&cfg_alone(""), &store, &net, 3).await;
+    assert_eq!((s.blocks, s.gaps), (4, 0));
+    let requests = requests(&store);
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0]["canary_logs"].as_u64().unwrap() > 0);
+    assert!(requests[0]["confirmed_by"].is_null());
+    assert!(all::<PairEvent>(&store).is_empty());
+}
+
+#[tokio::test]
+async fn a_short_range_without_any_canary_log_goes_to_the_quorum() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    for u in [A, B] {
+        net.tune(u, |b| b.no_canary = true);
+    }
+    let s = collect_with_cfg(&config(), &store, &net, 3).await;
+    assert_eq!((s.blocks, s.gaps), (4, 0));
+    assert!(requests(&store)[0]["confirmed_by"].as_str().is_some());
+
+    let (_d, store) = open();
+    let s = collect_with_cfg(&cfg_alone(""), &store, &net, 3).await;
+    assert!(s.gaps > 0);
+}
+
+#[tokio::test]
+async fn no_canary_pair_is_decoded_as_an_event() {
+    let (_d, store) = open();
+    let mut cfg = config();
+    cfg.canary_pairs.push(WBNB_PAIR.into());
+    let net = Net::new(false);
+    collect_with_cfg(&cfg, &store, &net, FULL_HEAD - FIRST_BLOCK).await;
+    // The only tracked pair with logs in the fixtures is a canary here, so no event is left.
+    assert!(all::<Pair>(&store).iter().any(|p| p.pair == WBNB_PAIR));
+    assert!(all::<PairEvent>(&store).is_empty());
+    let before = hashes(&store);
+    store.rebuild(&CombinedNormalizer).unwrap();
+    assert_eq!(hashes(&store), before);
+}
+
+#[test]
+fn rpc_config_protects_short_ranges() {
+    let cfg = Config::from_toml(include_str!("../../../config/rpc.toml")).unwrap();
+    assert_eq!((cfg.loop_sleep_secs, cfg.canary_min_blocks), (2, 4));
+    assert_eq!(cfg.canary_pairs, Config::default().canary_pairs);
+    assert_eq!(cfg.canary_pairs.len(), 4);
+    assert_eq!(cfg.canary_pairs[..2], [CANARY, SECOND_CANARY]);
+}
+
+#[test]
+fn a_config_that_would_run_unprotected_is_rejected() {
+    let endpoint = "\n[[endpoints]]\nurl = \"https://a.test\"\nrole = \"logs\"\n";
+    let error = |settings: String| {
+        Config::from_toml(&format!("{settings}{endpoint}"))
+            .unwrap_err()
+            .to_string()
+    };
+    let old = error(format!("canary_pair = \"{CANARY}\""));
+    assert!(old.contains("unknown field `canary_pair`"), "{old}");
+    assert!(old.contains("canary_pairs"), "{old}");
+    assert!(error("canary_pairs = []".into()).contains("canary_pairs"));
+    let second_is_bad = error(format!("canary_pairs = [\"{CANARY}\", \"0x12\"]"));
+    assert!(second_is_bad.contains("canary_pairs"), "{second_is_bad}");
+    assert!(error("canary_min_blocks = 0".into()).contains("positive"));
+    assert!(error("cycle_blocks = 3".into()).contains("must not exceed cycle_blocks"));
+}
+
+#[tokio::test]
+async fn chunks_fetched_past_a_trimmed_one_are_dropped() {
+    let cfg = config_with(
+        "backfill_cycle_blocks = 40\nbackfill_concurrency = 5\ncanary_min_blocks = 4",
+        &[(STATE, "state"), (A, "logs"), (B, "logs")],
+    );
+    let (_d, store) = open();
+    let net = Net::new(false);
+    // Five chunks over 170 blocks: the fourth ends near the head on a block without logs.
+    net.silent.lock().unwrap().push(FULL_HEAD - 10);
+    collect_with_cfg(&cfg, &store, &net, 169).await;
+    assert_covered(&store, FULL_HEAD - 169, FULL_HEAD - 11);
+    assert!(
+        logged_ranges(&net).contains(&10),
+        "the fifth chunk was fetched"
+    );
+}
+
+/// Few public nodes serve long ranges, so the second opinion needs a shorter one.
+#[tokio::test]
+async fn a_quorum_no_peer_can_serve_splits_the_range_until_one_can() {
+    let (_d, store) = open();
+    let net = Net::new(false);
+    net.tune(B, |b| {
+        b.max_range = Some(25);
+        b.range_msg = "log query range must not exceed 25 blocks";
+    });
+    net.silent.lock().unwrap().push(FULL_HEAD - 61);
+    collect_with(&cfg_lag(), &store, &net, 100, true)
+        .await
+        .unwrap();
+    assert!(all::<Gap>(&store).is_empty());
+    assert_covered(&store, FULL_HEAD - 100, FULL_HEAD);
+    let piece = accepted(&store)
+        .into_iter()
+        .find(|r| r.1 == FULL_HEAD - 61)
+        .unwrap();
+    assert!(piece.0 > FULL_HEAD - 100, "the range was split");
+    assert!(piece.2["confirmed_by"].is_string());
 }

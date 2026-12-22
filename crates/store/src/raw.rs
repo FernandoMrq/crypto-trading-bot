@@ -1,6 +1,8 @@
 //! Content-addressed raw segments: `raw/<source>/<kind>/<sha256>.bin`.
 
+use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 
 use bot_core::Cursor;
@@ -47,6 +49,45 @@ fn check_name(name: &str) -> Result<()> {
     }
 }
 
+/// The manifest entries in file order, plus where each segment path first appears.
+pub(crate) struct Manifest {
+    entries: Vec<ManifestEntry>,
+    /// Keyed by the hash of the path: millions of path strings would cost hundreds of MB.
+    by_path: HashMap<u64, usize>,
+}
+
+fn path_hash(path: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Manifest {
+    pub(crate) fn new(entries: Vec<ManifestEntry>) -> Manifest {
+        let mut by_path = HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            by_path.entry(path_hash(&e.path)).or_insert(i);
+        }
+        Manifest { entries, by_path }
+    }
+
+    fn push(&mut self, entry: ManifestEntry) {
+        self.by_path
+            .entry(path_hash(&entry.path))
+            .or_insert(self.entries.len());
+        self.entries.push(entry);
+    }
+
+    fn find(&self, path: &str) -> Option<&ManifestEntry> {
+        let first = &self.entries[*self.by_path.get(&path_hash(path))?];
+        if first.path == path {
+            return Some(first);
+        }
+        // Two paths with one hash: next to impossible, but never answer with the wrong entry.
+        self.entries.iter().find(|e| e.path == path)
+    }
+}
+
 impl Store {
     /// Writes `bytes` once. The manifest decides whether a segment exists, so a file
     /// left by a crash before its manifest line is simply registered by the retry.
@@ -60,8 +101,8 @@ impl Store {
         };
         let path = id.rel_path();
 
-        let mut entries = lock(&self.manifest);
-        if entries.iter().any(|e| e.path == path) {
+        let mut manifest = lock(&self.manifest);
+        if manifest.find(&path).is_some() {
             return Ok(id);
         }
         let dir = self.root.join("raw").join(&meta.source).join(&meta.kind);
@@ -88,15 +129,14 @@ impl Store {
             source_revision: meta.source_revision,
         };
         manifest::append(&self.root, &entry)?;
-        entries.push(entry);
+        manifest.push(entry);
         Ok(id)
     }
 
     pub fn read_raw(&self, id: &SegmentId) -> Result<Vec<u8>> {
         let path = id.rel_path();
         let expected = lock(&self.manifest)
-            .iter()
-            .find(|e| e.path == path)
+            .find(&path)
             .map(|e| e.sha256.clone())
             .ok_or_else(|| StoreError::UnknownSegment(path.clone()))?;
         let bytes = std::fs::read(self.root.join(&path))?;
@@ -111,7 +151,45 @@ impl Store {
         Ok(bytes)
     }
 
+    /// The manifest entry of one segment.
+    pub fn entry(&self, id: &SegmentId) -> Option<ManifestEntry> {
+        lock(&self.manifest).find(&id.rel_path()).cloned()
+    }
+
+    /// Runs `f` over the entries in manifest order without copying them. `f` runs under the
+    /// manifest lock, so it must not call the store.
+    pub fn with_entries<T>(&self, f: impl FnOnce(&[ManifestEntry]) -> T) -> T {
+        f(&lock(&self.manifest).entries)
+    }
+
+    /// Copies the whole manifest; on a live path use `entry` or `with_entries`.
     pub fn segments(&self) -> Vec<ManifestEntry> {
-        lock(&self.manifest).clone()
+        self.with_entries(<[ManifestEntry]>::to_vec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_collision_never_returns_another_paths_entry() {
+        let entry = |path: &str| ManifestEntry {
+            source: "s".into(),
+            kind: "k".into(),
+            path: path.into(),
+            sha256: String::new(),
+            bytes: 0,
+            cursor_from: Cursor::new(0, 0),
+            cursor_to: Cursor::new(0, 0),
+            retrieved_at_ms: 0,
+            source_revision: None,
+        };
+        let mut manifest = Manifest::new(vec![entry("a"), entry("b")]);
+        manifest.by_path.insert(path_hash("b"), 0);
+        manifest.by_path.insert(path_hash("c"), 0);
+
+        assert_eq!(manifest.find("b").map(|e| e.path.as_str()), Some("b"));
+        assert_eq!(manifest.find("c"), None);
     }
 }

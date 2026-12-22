@@ -9,9 +9,12 @@
 //! responses**: they keep the factory `PairCreated` logs and the tracked pairs' logs, plus
 //! per request the endpoint, params, total and canary log counts and the filter used. The
 //! unfiltered stream is about 2.7 GB a day, and the normalizer only needs the kept logs, so
-//! `rebuild` stays deterministic. A range that could not be proven served (the canary
-//! pair's log is missing from the response and no independent endpoint returned the same
-//! log set) becomes a `gap` segment, never "no events".
+//! `rebuild` stays deterministic. A range that could not be proven served (see
+//! [`crate::rpc_pool`]) is asked again against a new head, and becomes a `gap` segment only
+//! after `gap_after_secs`, never "no events". A segment ends where the proof ends, so blocks
+//! a log node does not have yet stay ahead of the resume point. Canary pairs are never
+//! decoded. Near the head the follower waits for `canary_min_blocks` new blocks, so it
+//! never asks for an unchecked range; `--once` leaves a shorter tail to the next run.
 //! Segment cursors carry the block number in `seq`: `cursor_to.seq` of the last
 //! `bsc-logs` segment is the last block collected, so resume needs no separate state file.
 
@@ -60,7 +63,9 @@ const BLOCK_MS_ESTIMATE: i64 = 450;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub endpoints: Vec<EndpointConfig>,
-    pub canary_pair: String,
+    /// A log from any of these proves a range was served.
+    pub canary_pairs: Vec<String>,
+    /// Shortest range that is checked, and the shortest the follower asks for.
     pub canary_min_blocks: u64,
     pub track_hours: u64,
     pub cycle_blocks: u64,
@@ -80,13 +85,20 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             endpoints: Vec::new(),
-            canary_pair: "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae".into(),
-            canary_min_blocks: 20,
+            canary_pairs: [
+                "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae",
+                "0xd367228572ecef90256eff50ff9d854e9966bc0e",
+                "0xcaaf3c41a40103a23eeaa4bba468af3cf5b0e0d8",
+                "0x721548d23f766a38800dd147e5289327cc6f825a",
+            ]
+            .map(String::from)
+            .to_vec(),
+            canary_min_blocks: 4,
             track_hours: 72,
             cycle_blocks: 40,
             backfill_cycle_blocks: 1000,
             backfill_concurrency: 1,
-            loop_sleep_secs: 10,
+            loop_sleep_secs: 2,
             gap_after_secs: 21_600,
             reprobe_min: 15,
             snapshots: SnapshotConfig::default(),
@@ -102,16 +114,21 @@ impl Config {
         if cfg.endpoints.is_empty() {
             return bad("no endpoints");
         }
-        cfg.canary_pair.make_ascii_lowercase();
-        let hex_ok = cfg
-            .canary_pair
-            .strip_prefix("0x")
-            .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !hex_ok {
-            return bad("canary_pair is not an address");
+        cfg.canary_pairs
+            .iter_mut()
+            .for_each(|c| c.make_ascii_lowercase());
+        let is_address = |c: &String| {
+            c.strip_prefix("0x")
+                .is_some_and(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
+        if cfg.canary_pairs.is_empty() || !cfg.canary_pairs.iter().all(is_address) {
+            return bad("canary_pairs must be a non-empty list of addresses");
         }
         if cfg.canary_min_blocks == 0 || cfg.cycle_blocks == 0 || cfg.track_hours == 0 {
             return bad("canary_min_blocks, cycle_blocks and track_hours must be positive");
+        }
+        if cfg.canary_min_blocks > cfg.cycle_blocks {
+            return bad("canary_min_blocks must not exceed cycle_blocks");
         }
         if cfg.backfill_concurrency == 0 || cfg.backfill_cycle_blocks < cfg.cycle_blocks {
             return bad(
@@ -208,8 +225,12 @@ fn amount_at(data: &[u8], i: usize) -> Result<Amount> {
     Amount::from_be_bytes32(word).map_err(parse_err)
 }
 
+fn is_canary(address: &str, canaries: &[String]) -> bool {
+    canaries.iter().any(|c| address.eq_ignore_ascii_case(c))
+}
+
 /// `Ok(None)` for logs this collector ignores: removed, canary, unknown topics.
-fn decode_log(log: &Value, canary: &str) -> Result<Option<Decoded>> {
+fn decode_log(log: &Value, canaries: &[String]) -> Result<Option<Decoded>> {
     if log["removed"].as_bool() == Some(true) {
         return Ok(None);
     }
@@ -235,7 +256,7 @@ fn decode_log(log: &Value, canary: &str) -> Result<Option<Decoded>> {
         return Ok(None);
     }
     let is_creation = topic0 == TOPIC_PAIR_CREATED;
-    if address == canary || is_creation != (address == FACTORY) {
+    if is_canary(&address, canaries) || is_creation != (address == FACTORY) {
         return Ok(None);
     }
     let topic = |i: usize| {
@@ -354,7 +375,8 @@ fn normalize_entry(entry: &ManifestEntry, bytes: &[u8]) -> Result<NormalizedRows
                 .filter(|r| r.accepted)
                 .flat_map(|r| &r.logs)
             {
-                match decode_log(log, &doc.canary)? {
+                // Every canary was left out of the kept logs when the segment was written.
+                match decode_log(log, std::slice::from_ref(&doc.canary))? {
                     Some(Decoded::Pair(p)) => rows.pairs.push(p),
                     Some(Decoded::Event(e)) => rows.pair_events.push(e),
                     None => {}
@@ -391,9 +413,7 @@ fn apply(store: &Store, entry: &ManifestEntry, bytes: &[u8]) -> Result<Counts> {
 pub(crate) fn ingest(store: &Store, meta: SegmentMeta, bytes: &[u8]) -> Result<Counts> {
     let id = store.write_raw(meta, bytes)?;
     let entry = store
-        .segments()
-        .into_iter()
-        .find(|e| e.id() == id)
+        .entry(&id)
         .ok_or_else(|| parse_err("segment missing from manifest"))?;
     apply(store, &entry, bytes)
 }
@@ -401,31 +421,35 @@ pub(crate) fn ingest(store: &Store, meta: SegmentMeta, bytes: &[u8]) -> Result<C
 /// A crash between `write_raw` and `append` leaves rows missing from tables; `append`
 /// dedups by key, so re-applying the last cycle's segments is safe.
 fn repair(store: &Store) -> Result<()> {
-    let segs: Vec<_> = store
-        .segments()
-        .into_iter()
-        .filter(|e| e.source == SOURCE)
-        .collect();
-    let Some(last) = segs.iter().rposition(|e| e.kind == KIND_LOGS) else {
-        return Ok(());
-    };
-    let first = segs[..last]
-        .iter()
-        .rposition(|e| e.kind == KIND_LOGS)
-        .map_or(0, |i| i + 1);
-    for e in &segs[first..=last] {
+    let segs: Vec<ManifestEntry> = store.with_entries(|entries| {
+        let is_logs = |e: &ManifestEntry| e.source == SOURCE && e.kind == KIND_LOGS;
+        let Some(last) = entries.iter().rposition(is_logs) else {
+            return Vec::new();
+        };
+        let first = entries[..last]
+            .iter()
+            .rposition(is_logs)
+            .map_or(0, |i| i + 1);
+        entries[first..=last]
+            .iter()
+            .filter(|e| e.source == SOURCE)
+            .cloned()
+            .collect()
+    });
+    for e in &segs {
         apply(store, e, &store.read_raw(&e.id())?)?;
     }
     Ok(())
 }
 
 fn next_block(store: &Store) -> Option<u64> {
-    store
-        .segments()
-        .iter()
-        .filter(|e| e.source == SOURCE && e.kind == KIND_LOGS)
-        .map(|e| e.cursor_to.seq + 1)
-        .max()
+    store.with_entries(|entries| {
+        entries
+            .iter()
+            .filter(|e| e.source == SOURCE && e.kind == KIND_LOGS)
+            .map(|e| e.cursor_to.seq + 1)
+            .max()
+    })
 }
 
 fn now_ms() -> i64 {
@@ -481,7 +505,7 @@ struct Collector<'a> {
 
 /// Topic-only queries also return logs of unrelated contracts that share a topic, so only
 /// factory logs are decoded strictly here; tracked pairs are decoded in `process`.
-fn validator(canary: String) -> impl Fn(&[Value]) -> std::result::Result<(), String> {
+fn validator(canaries: Vec<String>) -> impl Fn(&[Value]) -> std::result::Result<(), String> {
     move |logs| {
         logs.iter()
             .filter(|l| {
@@ -489,7 +513,7 @@ fn validator(canary: String) -> impl Fn(&[Value]) -> std::result::Result<(), Str
                     .as_str()
                     .is_some_and(|a| a.eq_ignore_ascii_case(FACTORY))
             })
-            .try_for_each(|l| decode_log(l, &canary).map(drop))
+            .try_for_each(|l| decode_log(l, &canaries).map(drop))
             .map_err(|e| e.to_string())
     }
 }
@@ -513,8 +537,9 @@ impl Collector<'_> {
         let LogsOutcome {
             mut requests,
             failed,
+            trimmed_to: _,
         } = outcome;
-        let canary = self.cfg.canary_pair.as_str();
+        let canaries = self.cfg.canary_pairs.as_slice();
         let gaps: Vec<GapDoc> = failed
             .iter()
             .flat_map(|f| self.gap_docs(f.from, f.to, &f.reason))
@@ -527,7 +552,7 @@ impl Collector<'_> {
             .filter(|l| {
                 l["address"]
                     .as_str()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(canary))
+                    .is_some_and(|a| is_canary(a, canaries))
             })
             .filter_map(|l| {
                 Some((
@@ -565,7 +590,7 @@ impl Collector<'_> {
                 if address != FACTORY && !self.tracked.contains_key(&address) {
                     continue;
                 }
-                match decode_log(&log, canary) {
+                match decode_log(&log, canaries) {
                     Ok(Some(Decoded::Pair(p))) => {
                         if p.token0 == WBNB || p.token1 == WBNB {
                             self.tracked.insert(p.pair.clone(), p.event_time_ms);
@@ -663,7 +688,8 @@ impl Collector<'_> {
                 ingest(self.store, meta(KIND_GAP, g.from_block, g.to_block), &bytes)?.gaps;
         }
         let doc = LogsDoc {
-            canary: self.cfg.canary_pair.clone(),
+            // One address, as stored segments have it; see `normalize_entry`.
+            canary: self.cfg.canary_pairs.first().cloned().unwrap_or_default(),
             from_block: from,
             to_block: to,
             requests,
@@ -732,7 +758,7 @@ pub async fn collect_bsc_notify<H: HttpPost>(
         fresh: Vec::new(),
         notify,
     };
-    let validate = validator(cfg.canary_pair.clone());
+    let validate = validator(cfg.canary_pairs.clone());
     let mut summary = Summary::default();
     let mut stall: Option<Stall> = None;
     let mut head_failures = 0u32;
@@ -763,7 +789,8 @@ pub async fn collect_bsc_notify<H: HttpPost>(
         let depth = pool.max_depth();
         summary.depth_cap = depth;
         // Never skip forward: probed depth is only an endpoint preference when resuming.
-        let mut next = match next_block(store) {
+        // An empty store keeps its first start while it waits, instead of moving with the head.
+        let mut next = match next_block(store).or(summary.start_block) {
             Some(n) => n,
             None => {
                 if opts.backfill_blocks > depth {
@@ -773,11 +800,17 @@ pub async fn collect_bsc_notify<H: HttpPost>(
                         "backfill limited to the proven canary depth"
                     );
                 }
-                head.number.saturating_sub(opts.backfill_blocks.min(depth))
+                // Back far enough that a whole minimum range can be asked for at once.
+                let back = opts.backfill_blocks.min(depth);
+                head.number
+                    .saturating_sub(back.max(cfg.canary_min_blocks.saturating_sub(1)))
             }
         };
         summary.start_block.get_or_insert(next);
-        while next <= head.number && !stop.load(Ordering::Relaxed) {
+        // A shorter range would be accepted without a canary, so it waits for more blocks.
+        let ready = |from: u64| from + cfg.canary_min_blocks <= head.number + 1;
+        let mut failed = false;
+        while ready(next) && !stop.load(Ordering::Relaxed) {
             let parallel = if is_backfill(cfg, head.number - next + 1) {
                 cfg.backfill_concurrency
             } else {
@@ -785,7 +818,7 @@ pub async fn collect_bsc_notify<H: HttpPost>(
             };
             let mut plan = Vec::new();
             let mut start = next;
-            while plan.len() < parallel && start <= head.number {
+            while plan.len() < parallel && ready(start) {
                 let to = start + cycle_size(cfg, head.number - start + 1) - 1;
                 plan.push((start, to));
                 start = to + 1;
@@ -796,6 +829,7 @@ pub async fn collect_bsc_notify<H: HttpPost>(
             )
             .await;
             let mut retry = None;
+            let mut trimmed = false;
             for ((f, t), outcome) in plan.into_iter().zip(fetched) {
                 if !outcome.failed.is_empty() {
                     let s = match stall.take() {
@@ -813,22 +847,27 @@ pub async fn collect_bsc_notify<H: HttpPost>(
                             attempts = s.attempts + 1,
                             "range failed on every endpoint; waiting"
                         );
-                        retry = Some((f, s));
+                        retry = Some(s);
                         break;
                     }
                 }
                 stall = None;
-                let report = run.process(f, t, outcome)?;
+                let end = outcome.trimmed_to.unwrap_or(t);
+                let report = run.process(f, end, outcome)?;
                 summary.cycles += 1;
-                summary.blocks += t - f + 1;
+                summary.blocks += end - f + 1;
                 summary.pairs += report.new_pairs;
                 summary.events += report.events;
                 summary.gaps += report.gaps;
                 on_cycle(&report);
-                next = t + 1;
+                next = end + 1;
+                // Chunks fetched past a trimmed end would leave a hole.
+                if end < t {
+                    trimmed = true;
+                    break;
+                }
             }
-            if let Some((f, mut s)) = retry {
-                next = f;
+            if let Some(mut s) = retry {
                 s.attempts += 1;
                 let attempts = s.attempts;
                 stall = Some(s);
@@ -837,7 +876,16 @@ pub async fn collect_bsc_notify<H: HttpPost>(
                     last_probe = Instant::now();
                 }
                 sleep_unless_stopped(backoff(attempts - 1), stop).await;
+                failed = true;
+                break;
             }
+            if trimmed {
+                break;
+            }
+        }
+        // A failed range is asked again against a new head, so it can grow past what failed.
+        if failed {
+            continue;
         }
         if opts.once {
             break;

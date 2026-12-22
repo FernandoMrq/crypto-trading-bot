@@ -70,8 +70,9 @@ pub trait Normalizer {
 
 pub struct Store {
     root: PathBuf,
-    manifest: Mutex<Vec<ManifestEntry>>,
+    manifest: Mutex<raw::Manifest>,
     keys: Mutex<tables::KeyIndex>,
+    ranges: Mutex<tables::PartRanges>,
 }
 
 impl Store {
@@ -88,8 +89,9 @@ impl Store {
         std::fs::create_dir_all(root)?;
         Ok(Store {
             root: root.to_path_buf(),
-            manifest: Mutex::new(manifest::load(root, true)?),
+            manifest: Mutex::new(raw::Manifest::new(manifest::load(root, true)?)),
             keys: Mutex::new(tables::KeyIndex::new(tables::DEFAULT_LOADED_DATES)),
+            ranges: Mutex::default(),
         })
     }
 
@@ -98,8 +100,9 @@ impl Store {
     pub fn open_read_only(root: &Path) -> Result<Store> {
         Ok(Store {
             root: root.to_path_buf(),
-            manifest: Mutex::new(manifest::load(root, false)?),
+            manifest: Mutex::new(raw::Manifest::new(manifest::load(root, false)?)),
             keys: Mutex::new(tables::KeyIndex::new(tables::DEFAULT_LOADED_DATES)),
+            ranges: Mutex::default(),
         })
     }
 
@@ -129,6 +132,7 @@ impl Store {
                 manifest::sync_dir(&self.root)?;
             }
             keys.sets.clear();
+            lock(&self.ranges).clear();
         }
         for entry in self.segments() {
             let bytes = self.read_raw(&entry.id())?;

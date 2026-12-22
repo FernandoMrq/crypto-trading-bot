@@ -51,15 +51,27 @@ inspected the loop treats the switch as set. The daily loss lock (`risk.toml`
    (the book lives in memory), so a restart starts flat; the old run's audit log stays as it was.
 3. Check the collector first (`systemctl --user status cryptobot-collect`, `cryptobot data report`).
 
+## Wrong clock after boot
+
+- **Symptom**: the machine booted with the wrong time: the journal and run folder names carry
+  future or past times, and `cryptobot status` ages look wrong. `timedatectl` shows `RTC time`
+  far from `Universal time`.
+- **Operator step** (needs root), once the system clock is synchronized: `sudo hwclock --systohc`.
+- Both services wait up to 5 minutes for NTP before starting; `journalctl --user` says
+  `clock not synchronized` if they started without it.
+- If the clock steps back more than 60 s under a running paper service, it exits with
+  `clock stepped back` and systemd restarts it 60 s later into a new run that starts flat; nothing
+  to do.
+
 ## Forward run as a service
 
 `deploy/cryptobot-paper.service` runs `model_signal` (fold 3 of dataset `2dc19c2f79b9`) from
-2026-12-22T00:00Z, the end of its dataset. Its header has the install steps and explains the two
-values that differ from `config/`: `latency_blocks = 40` and `stall_after_secs = 2700`.
+2026-12-22T00:00Z, the end of its dataset. Its header has the install steps and explains the one
+value that differs from `config/`: `latency_blocks = 40`.
 
 - Follow: `cryptobot status`. Stop for good: `systemctl --user disable --now cryptobot-paper`.
-- Decisions show up about 25 minutes after the fact (`--lag-secs 1500`): Binance bars reach the
-  store up to 21 minutes late, and later rows would be dropped. Fills are simulated at event time,
+- Decisions show up about 90 seconds after the fact (`--lag-secs 90`): a row stored later than
+  that is dropped, so a longer collector outage loses rows for this run (restart it to replay). Fills are simulated at event time,
   so results are not affected.
 - A restart replays from the start into a new run folder: about 18 s per hour of data.
 - `paper-compare` needs the same `--config-dir` and `--model-dir` as the service.

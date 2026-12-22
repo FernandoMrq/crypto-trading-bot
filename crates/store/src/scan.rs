@@ -20,8 +20,8 @@ impl Store {
         self.select(Some(from_exclusive), until)
     }
 
-    /// Reads only the date partitions of `available_at` that can hold a match; a
-    /// bound outside the four-digit-year range leaves that side open.
+    /// Reads only the date partitions and parts of `available_at` that can hold a match;
+    /// a date bound outside the four-digit-year range leaves that side open.
     fn select<R: StoreRow>(&self, after: Option<Cursor>, until: Cursor) -> Result<Vec<R>> {
         let bound = |ms: i64| {
             (FIRST_4_DIGIT_MS..=LAST_4_DIGIT_MS)
@@ -29,16 +29,20 @@ impl Store {
                 .then(|| date_dir(ms))
         };
         // Nothing at `a.available_at_ms` is above `Cursor::end_of` of it.
-        let first = after.and_then(|a| {
-            bound(
-                a.available_at_ms
-                    .saturating_add(i64::from(a.seq == u64::MAX)),
-            )
+        let from_ms = after.map(|a| {
+            a.available_at_ms
+                .saturating_add(i64::from(a.seq == u64::MAX))
         });
+        let first = from_ms.and_then(bound);
         let last = bound(until.available_at_ms);
-        let mut rows = self.read_days::<R>(|day| {
-            first.as_deref().is_none_or(|f| day >= f) && last.as_deref().is_none_or(|l| day <= l)
-        })?;
+        let mut rows = self.read_days::<R>(
+            |day| {
+                first.as_deref().is_none_or(|f| day >= f)
+                    && last.as_deref().is_none_or(|l| day <= l)
+            },
+            from_ms.unwrap_or(i64::MIN),
+            until.available_at_ms,
+        )?;
         rows.retain(|r| {
             let c = r.cursor();
             c <= until && after.is_none_or(|a| c > a)

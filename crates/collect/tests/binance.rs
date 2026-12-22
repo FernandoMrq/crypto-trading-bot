@@ -1,13 +1,15 @@
 #![allow(clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bot_core::{Cursor, Gap, Kline, KlineSource, Table};
 use collect::Result;
 use collect::binance::{BinanceNormalizer, Config, KIND_ARCHIVE, SOURCE, collect_binance};
 use collect::http::{HttpGet, HttpResponse};
+use sha2::{Digest, Sha256};
 use store::{ManifestEntry, Normalizer, Store};
 
 const FIXTURE: &str = "BNBUSDT-1m-2026-11-27.zip";
@@ -293,5 +295,49 @@ async fn extra_interval_is_collected_from_its_own_month() {
             "symbols = []\ninterval = \"1m\"\n[[extra]]\ninterval = \"1s\"\nfrom = \"x\""
         )
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn ingesting_an_archive_yields_to_the_other_collectors() {
+    const NOV: i64 = DAY_START - 26 * 86_400_000; // 2026-11-01
+    let zip = zip_of(
+        &(0..3)
+            .map(|day| csv_row(NOV + day * 86_400_000))
+            .collect::<String>(),
+    );
+    let url =
+        "https://data.binance.vision/data/spot/monthly/klines/BNBUSDT/1m/BNBUSDT-1m-2026-11.zip";
+    let fake = Fake::default();
+    let sum = hex::encode(Sha256::digest(&zip));
+    fake.put(&format!("{url}.CHECKSUM"), 200, sum.into_bytes());
+    fake.put(url, 200, zip);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+
+    let done = AtomicBool::new(false);
+    let run = async {
+        let s = collect_binance(&store, &fake, &config(), (2026, 11), NOV + 30 * 86_400_000)
+            .await
+            .unwrap();
+        done.store(true, Ordering::Relaxed);
+        s
+    };
+    let other = async {
+        let mut seen = BTreeSet::new();
+        while !done.load(Ordering::Relaxed) {
+            seen.insert(klines(&store, KlineSource::Archive).len());
+            tokio::task::yield_now().await;
+        }
+        seen
+    };
+    // `biased` always polls the run first, so the other collector only gets turns the run
+    // gives up, one after each of them.
+    let (summary, seen) = tokio::join!(biased; run, other);
+
+    assert_eq!(summary.rows, 3);
+    assert!(
+        seen.is_superset(&BTreeSet::from([1, 2])),
+        "no turn between the days: {seen:?}"
     );
 }

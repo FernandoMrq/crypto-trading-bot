@@ -5,30 +5,29 @@
 #   mkdir -p $D/paper-config $D/models/2dc19c2f79b9-fold_3
 #   cp config/{sim,risk,strategies,features,alerts}.toml $D/paper-config/
 #   cp research/artifacts/2dc19c2f79b9/fold_3/model.{onnx,json} $D/models/2dc19c2f79b9-fold_3/
-# Then change two values in $D/paper-config:
-#   sim.toml     latency_blocks = 40      (18 s: our data reaches the store 14 s late at the median)
-#   alerts.toml  stall_after_secs = 2700  (must exceed --lag-secs)
+# Then change one value in $D/paper-config:
+#   sim.toml     latency_blocks = 40      (18 s; kept until 2026-12-27 so the run stays comparable)
 #   cp deploy/cryptobot-paper.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now cryptobot-paper
 # Follow it:  ~/.local/share/cryptobot/bin/cryptobot status
 #
-# --lag-secs 1500: Binance bars are stored up to 21 minutes late, and a row that arrives after
-# its window is never delivered. Fills are simulated at event time, so the wait only delays the
-# report. --from is the end of the model's dataset: a restart replays from there into a new run
-# folder, so no position is lost.
-# CPUQuota: the feed never sleeps while one read (12 s of CPU) outlasts the clock; remove the
-# limit once reads are cheap, because it also slows the replay after a restart.
+# --lag-secs 90: a row stored after its window was read is never delivered. Binance bars reach the
+# store in about 10 s, so this leaves room for a short collector restart. Fills are simulated at
+# event time, so the wait only delays the report. --from is the end of the model's dataset: a
+# restart replays from there into a new run folder, so no position is lost.
 [Unit]
 Description=cryptobot paper run (model_signal, simulated fills)
 After=cryptobot-collect.service
 
 [Service]
-ExecStart=%h/.local/share/cryptobot/bin/cryptobot paper --strategy model_signal --model-dir %h/.local/share/cryptobot/models/2dc19c2f79b9-fold_3 --config-dir %h/.local/share/cryptobot/paper-config --data-dir %h/.local/share/cryptobot --from 2026-12-22T00:00:00Z --lag-secs 1500
+# A wrong boot clock names the run folder in the future: wait up to 5 minutes for NTP, then start anyway.
+ExecStartPre=/bin/sh -c 'timeout 300 sh -c "until timedatectl show -p NTPSynchronized --value | grep -qx yes; do sleep 5; done" || echo "clock not synchronized after 5 minutes, starting anyway"'
+TimeoutStartSec=360
+ExecStart=%h/.local/share/cryptobot/bin/cryptobot paper --strategy model_signal --model-dir %h/.local/share/cryptobot/models/2dc19c2f79b9-fold_3 --config-dir %h/.local/share/cryptobot/paper-config --data-dir %h/.local/share/cryptobot --from 2026-12-22T00:00:00Z --lag-secs 90
 Restart=on-failure
 RestartSec=60
 Nice=10
-CPUQuota=25%
 KillSignal=SIGTERM
 TimeoutStopSec=120
 

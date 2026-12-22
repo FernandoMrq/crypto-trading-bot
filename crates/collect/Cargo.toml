@@ -20,7 +20,7 @@ sha2 = "0.11.2"
 store = { version = "0.1.0", path = "../store" }
 thiserror = "2.0.21"
 tiny-keccak = { version = "2.0.2", features = ["keccak"] }
-tokio = { version = "1.54.1", features = ["time", "sync"] }
+tokio = { version = "1.54.1", features = ["rt", "time", "sync"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

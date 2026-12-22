@@ -236,13 +236,22 @@ pub fn status(args: StatusArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Run folders are named `<start ms>-<strategy>`, so the greatest name is the newest.
+/// A running run beats a stopped one; then the newest. Run folders are named
+/// `<start ms>-<strategy>`, but a wrong clock can put a stopped run in the future.
+/// A crashed run keeps saying `running`, so it also needs a status written close to now
+/// (either direction: it may have crashed under a clock that was ahead).
 fn newest_run(dir: &Path) -> Option<PathBuf> {
+    const FRESH_MS: u64 = 10 * 60 * 1000;
+    let now = now_ms();
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
         .filter(|e| e.path().join("status.json").is_file())
-        .max_by_key(|e| e.file_name())
+        .max_by_key(|e| {
+            let running = PaperStatus::read(&e.path())
+                .is_ok_and(|s| s.state == "running" && s.updated_ms.abs_diff(now) <= FRESH_MS);
+            (running, e.file_name())
+        })
         .map(|e| e.path())
 }
 

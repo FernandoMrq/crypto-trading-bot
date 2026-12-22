@@ -52,11 +52,17 @@ pub struct Health {
     pub caught_up: bool,
 }
 
+/// Larger than any NTP slew or step the feed should ride out.
+const MAX_STEP_BACK_MS: i64 = 60_000;
+
 type ReadWindow = Box<dyn FnMut(i64, i64) -> Result<Vec<Event>, FeedError>>;
 
 /// Delivers, window by window, exactly the events a replay of the same span delivers
 /// (the window reader is `sim::read_window` in production), so a strategy cannot tell
 /// paper from replay. The store is only read, so it runs beside the collector.
+///
+/// A clock more than 60 s behind its latest reading is a feed error: the
+/// feed would otherwise stay silent until real time passed what it already delivered.
 ///
 /// shortcut: a row stored after the window holding its `available_at_ms` was read is never
 /// delivered (no late-row detection); `lag_ms` is the margin. Add a scan of the already
@@ -67,6 +73,9 @@ pub struct LiveFeed {
     opts: LiveOptions,
     stop: Arc<AtomicBool>,
     delivered_to: i64,
+    latest_now_ms: i64,
+    /// The last read caught up: wait a poll before the next one, however long it took.
+    rest: bool,
     buffer: VecDeque<Event>,
     last_row_ms: Option<i64>,
     on_window: Option<Box<dyn FnMut(Health)>>,
@@ -86,6 +95,8 @@ impl LiveFeed {
             read: Box::new(read),
             clock,
             delivered_to: opts.from_ms.saturating_sub(1),
+            latest_now_ms: i64::MIN,
+            rest: false,
             opts,
             stop,
             buffer: VecDeque::new(),
@@ -119,7 +130,22 @@ impl EventFeed for LiveFeed {
             if let Some(event) = self.buffer.pop_front() {
                 return Some(Ok(event));
             }
+            if self.opts.until_ms.is_some_and(|u| self.delivered_to >= u) {
+                return None;
+            }
+            if std::mem::take(&mut self.rest) {
+                self.wait();
+                continue;
+            }
             let now_ms = self.clock.now_ms();
+            if now_ms < self.latest_now_ms.saturating_sub(MAX_STEP_BACK_MS) {
+                return Some(Err(FeedError::Source(format!(
+                    "clock stepped back {} s (from {} to {now_ms} ms): restart to resume",
+                    self.latest_now_ms.saturating_sub(now_ms) / 1000,
+                    self.latest_now_ms
+                ))));
+            }
+            self.latest_now_ms = self.latest_now_ms.max(now_ms);
             let mut horizon = now_ms.saturating_sub(self.opts.lag_ms);
             if let Some(until) = self.opts.until_ms {
                 horizon = horizon.min(until);
@@ -131,6 +157,7 @@ impl EventFeed for LiveFeed {
                     Err(e) => return Some(Err(e)),
                 };
                 self.delivered_to = to;
+                self.rest = to == horizon;
                 for e in &events {
                     if !matches!(e, Event::Tick { .. }) {
                         self.last_row_ms = self.last_row_ms.max(Some(e.cursor().available_at_ms));
@@ -145,9 +172,6 @@ impl EventFeed for LiveFeed {
                     });
                 }
                 continue;
-            }
-            if self.opts.until_ms.is_some_and(|u| self.delivered_to >= u) {
-                return None;
             }
             self.wait();
         }

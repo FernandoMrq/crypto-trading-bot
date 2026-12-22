@@ -84,7 +84,7 @@ fn read_pool(cfg: &LiveConfig) -> Result<PoolRpc, Box<dyn Error>> {
         })
         .collect();
     let http = ReqwestHttp::new()?.with_retries(1);
-    Ok(PoolRpc(RpcPool::new(http, &endpoints, "", 0)))
+    Ok(PoolRpc(RpcPool::new(http, &endpoints, &[], 0)))
 }
 
 /// The submission endpoint: one URL, one attempt, no failover. Errors name the host only.

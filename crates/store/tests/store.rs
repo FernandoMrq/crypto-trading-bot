@@ -306,6 +306,33 @@ fn file_without_manifest_line_is_registered_by_a_later_write() {
 }
 
 #[test]
+fn lookup_works_after_reopening_and_the_first_of_duplicate_lines_wins() {
+    let dir = TempDir::new().unwrap();
+    let (one, two) = {
+        let store = Store::open(dir.path()).unwrap();
+        (
+            store.write_raw(meta("s", "k"), b"one").unwrap(),
+            store.write_raw(meta("s", "k"), b"two").unwrap(),
+        )
+    };
+    let path = dir.path().join("manifest.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let again = text.lines().next().unwrap().replace("rev-1", "rev-2");
+    std::fs::write(&path, format!("{text}{again}\n")).unwrap();
+
+    let store = Store::open(dir.path()).unwrap();
+    let entry = store.entry(&one).unwrap();
+    assert_eq!(entry.id(), one);
+    assert_eq!(entry.source_revision.as_deref(), Some("rev-1"));
+    assert_eq!(store.entry(&two).unwrap().id(), two);
+    assert_eq!(store.read_raw(&two).unwrap(), b"two");
+    assert_eq!(store.write_raw(meta("s", "k"), b"two").unwrap(), two);
+    let three = store.write_raw(meta("s", "k"), b"three").unwrap();
+    assert_eq!(store.entry(&three).unwrap().id(), three);
+    assert_eq!(store.with_entries(<[ManifestEntry]>::len), 4);
+}
+
+#[test]
 fn torn_manifest_line_is_dropped_on_open() {
     let dir = TempDir::new().unwrap();
     {
@@ -477,4 +504,150 @@ fn loaded_date_sets_stay_bounded_and_append_stays_idempotent() {
     assert_eq!(store.append(&rows).unwrap(), 0);
     assert!(store.loaded_date_sets() <= 2);
     assert_eq!(store.scan::<Kline>(Cursor::MAX).unwrap().len(), 10);
+}
+
+/// Ranges around every stored time, compared with the unbounded read filtered by hand.
+fn assert_ranges_match_a_full_read(store: &Store, stored: usize) {
+    let full = store.scan::<Kline>(Cursor::MAX).unwrap();
+    assert_eq!(full.len(), stored);
+    assert_eq!(full, sorted(full.clone()));
+    let times = [
+        0, 49, 50, 51, 100, 199, 200, 500, 700, 800, 900, 901, 1000, 1001, 5000, 6000,
+    ];
+    for from in times {
+        for to in times {
+            for (from_seq, until_seq) in [(0, 0), (0, u64::MAX), (u64::MAX, u64::MAX)] {
+                let after = Cursor::new(from, from_seq);
+                let until = Cursor::new(to, until_seq);
+                let expected: Vec<Kline> = full
+                    .iter()
+                    .filter(|r| r.cursor() > after && r.cursor() <= until)
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    store.scan_range::<Kline>(after, until).unwrap(),
+                    expected,
+                    "({after:?}, {until:?}]"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn range_reads_equal_a_full_read_over_overlapping_unordered_and_single_row_parts() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let parts = [
+        vec![kline(1, 500, 0), kline(2, 100, 0), kline(3, 900, 0)],
+        vec![kline(4, 800, 0), kline(5, 200, 0)],
+        vec![kline(6, 50, 0)],
+        vec![kline(7, 1000, 1), kline(8, 1000, 0)],
+        vec![kline(9, 500, 1)],
+    ];
+    for part in &parts {
+        store.append(part).unwrap();
+    }
+    assert_ranges_match_a_full_read(&store, 9);
+
+    store
+        .append(&[kline(10, 700, 0), kline(11, 60, 0)])
+        .unwrap();
+    store.append(&[kline(12, 5000, 0)]).unwrap();
+    assert_ranges_match_a_full_read(&store, 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_range_read_does_not_reopen_parts_outside_the_window() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let rows = [kline(1, 100, 0), kline(2, 200, 0), kline(3, 300, 0)];
+    for row in &rows {
+        store.append(std::slice::from_ref(row)).unwrap();
+    }
+    let window = || {
+        store
+            .scan_range::<Kline>(Cursor::end_of(150), Cursor::end_of(250))
+            .unwrap()
+    };
+    assert_eq!(window(), rows[1..2]);
+
+    for part in ["part-0.parquet", "part-2.parquet"] {
+        let path = dir.path().join("tables/klines/1970-01-01").join(part);
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    assert_eq!(window(), rows[1..2]);
+}
+
+#[test]
+fn a_part_without_statistics_is_read_normally() {
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.append(&[kline(1, 100, 0)]).unwrap();
+    let bare = [kline(2, 200, 0)];
+    let batch = Kline::to_batch(&bare).unwrap();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::None)
+        .build();
+    let path = dir.path().join("tables/klines/1970-01-01/part-1.parquet");
+    let file = std::fs::File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    for _ in 0..2 {
+        let got = store
+            .scan_range::<Kline>(Cursor::end_of(150), Cursor::end_of(250))
+            .unwrap();
+        assert_eq!(got, bare);
+    }
+}
+
+/// [`LineNormalizer`] with every row moved later, so a rebuild reuses part names for
+/// other times.
+struct Later(i64);
+
+impl Normalizer for Later {
+    fn normalize(
+        &self,
+        entry: &ManifestEntry,
+        bytes: &[u8],
+    ) -> Result<NormalizedRows, NormalizeError> {
+        let mut out = LineNormalizer.normalize(entry, bytes)?;
+        for k in &mut out.klines {
+            k.available_at_ms += self.0;
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn a_rebuild_is_seen_by_this_handle_and_by_a_reader_that_was_already_open() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.write_raw(meta("src", "k"), b"1,100\n").unwrap();
+    store.rebuild(&Later(0)).unwrap();
+    let reader = Store::open_read_only(dir.path()).unwrap();
+    let times = |s: &Store| {
+        s.scan_range::<Kline>(Cursor::end_of(1000), Cursor::end_of(2000))
+            .unwrap()
+            .iter()
+            .map(|k| k.available_at_ms)
+            .collect::<Vec<_>>()
+    };
+    assert!(times(&store).is_empty() && times(&reader).is_empty());
+
+    // Longer than the file system's timestamp step.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    store.rebuild(&Later(1000)).unwrap();
+
+    assert_eq!(times(&store), [1100]);
+    assert_eq!(times(&reader), [1100]);
 }

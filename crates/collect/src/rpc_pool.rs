@@ -1,10 +1,22 @@
 //! JSON-RPC endpoint pool for free, unreliable BSC nodes.
 //!
-//! Nothing a node returns is trusted blindly: a range counts as served only when the
-//! response contains a log from an always-active canary pair. A canary-empty range is
-//! accepted only when a second endpoint run by a different operator returns the same log
-//! set (a single node can be out of sync or silently drop logs). Range errors split the
-//! range; any other failure fails over to the next endpoint.
+//! Nothing a node returns is trusted blindly. A range needs two proofs:
+//!
+//! - the node serves our topics: a log from any of the always-active canary pairs. A
+//!   canary-empty range is accepted only when a second endpoint run by a different operator
+//!   returns the same log set. Ranges under `canary_min_blocks` are too short to expect a
+//!   canary and skip this; the follower never asks for one.
+//! - the node has reached the end: a log, of any contract, in the last block asked for. A
+//!   canary log alone does not show it, and a node behind the head answers with what it has.
+//!
+//! Within 20 blocks of the head, a range whose last block has no log is accepted only up to
+//! the block of its newest log (`LogsOutcome::trimmed_to`), and the rest is asked for
+//! again. An inner piece of a split cannot stop early, and an answer with no log at all is
+//! never confirmed there: both fail over. Farther below the head, an empty last block goes
+//! to the second endpoint.
+//!
+//! Range errors split a range longer than `canary_min_blocks`, and the pieces of a checked
+//! range are checked too; any other failure fails over to the next endpoint.
 //!
 //! Log queries carry only a topic filter (free nodes cap address arrays at 10 or refuse
 //! them), so the pool returns every matching log and the caller filters locally.
@@ -28,6 +40,8 @@ const DEPTH_OFFSETS: [u64; 11] = [
 const FINALITY_FALLBACK_BLOCKS: u64 = 15;
 const PROBE_WINDOW: u64 = 20;
 const PROBE_TOP_MARGIN: u64 = 200;
+/// A range ending this close to the head may be beyond what a log node has.
+const NEAR_HEAD_BLOCKS: u64 = 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -122,6 +136,8 @@ pub struct FailedRange {
 pub struct LogsOutcome {
     pub requests: Vec<Request>,
     pub failed: Vec<FailedRange>,
+    /// Set when only the blocks up to here were proven: the rest must be asked for again.
+    pub trimmed_to: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +231,7 @@ impl Endpoint {
 pub struct RpcPool<H> {
     http: H,
     eps: Vec<Endpoint>,
-    canary: String,
+    canaries: Vec<String>,
     canary_min_blocks: u64,
     head: AtomicU64,
 }
@@ -320,7 +336,7 @@ impl<H: HttpPost> RpcPool<H> {
     pub fn new(
         http: H,
         endpoints: &[EndpointConfig],
-        canary: &str,
+        canaries: &[String],
         canary_min_blocks: u64,
     ) -> Self {
         let eps = endpoints
@@ -340,10 +356,16 @@ impl<H: HttpPost> RpcPool<H> {
         Self {
             http,
             eps,
-            canary: canary.to_ascii_lowercase(),
+            canaries: canaries.iter().map(|c| c.to_ascii_lowercase()).collect(),
             canary_min_blocks,
             head: AtomicU64::new(0),
         }
+    }
+
+    fn is_canary(&self, log: &Value) -> bool {
+        log["address"]
+            .as_str()
+            .is_some_and(|a| self.canaries.iter().any(|c| a.eq_ignore_ascii_case(c)))
     }
 
     /// `true` when no endpoint can serve logs.
@@ -540,10 +562,11 @@ impl<H: HttpPost> RpcPool<H> {
         let mut work = vec![(from, to)];
         while let Some((f, t)) = work.pop() {
             match self
-                .range_once(f, t, topics, validate, &mut out.requests)
+                .range_once(f, t, (from, to), topics, validate, &mut out.requests)
                 .await
             {
-                Ok(()) => {}
+                // Only the last piece can stop early, so this never leaves a hole.
+                Ok(end) => out.trimmed_to = (end < t).then_some(end),
                 Err((reason, true)) if t > f => {
                     tracing::debug!(from = f, to = t, %reason, "splitting range");
                     let mid = f + (t - f) / 2;
@@ -572,15 +595,17 @@ impl<H: HttpPost> RpcPool<H> {
         out
     }
 
+    /// `Ok` is the last block accepted for `[f, t]`, a piece of the `asked` range.
     /// `Err((reason, splittable))`: splitting the range could help.
     async fn range_once(
         &self,
         f: u64,
         t: u64,
+        asked: (u64, u64),
         topics: &[&str],
         validate: &dyn Fn(&[Value]) -> Result<(), String>,
         reqs: &mut Vec<Request>,
-    ) -> Result<(), (String, bool)> {
+    ) -> Result<u64, (String, bool)> {
         let head = self.head.load(Ordering::Relaxed);
         let mut notes = Vec::new();
         let mut splittable = false;
@@ -603,16 +628,21 @@ impl<H: HttpPost> RpcPool<H> {
                 ));
                 continue;
             }
-            let attempt = self.try_endpoint(ep, f, t, topics, validate).await;
+            let attempt = self.try_endpoint(ep, f, t, asked, topics, validate).await;
             match attempt {
                 Ok(req) => {
+                    let end = req.to_block;
                     reqs.push(req);
-                    return Ok(());
+                    return Ok(end);
                 }
                 Err(failure) => {
                     let (e, req) = *failure;
                     reqs.push(req);
-                    if let CallError::Range(m) = &e {
+                    // A range error on a few blocks is not about size (a node behind the
+                    // head says this too), so the next endpoint is asked instead.
+                    if let CallError::Range(m) = &e
+                        && t - f + 1 > self.canary_min_blocks
+                    {
                         return Err((format!("{}: {m}", ep.url), true));
                     }
                     notes.push(format!("{}: {}", ep.url, e.message()));
@@ -627,6 +657,7 @@ impl<H: HttpPost> RpcPool<H> {
         ep: &Endpoint,
         f: u64,
         t: u64,
+        asked: (u64, u64),
         topics: &[&str],
         validate: &dyn Fn(&[Value]) -> Result<(), String>,
     ) -> Result<Request, Box<(CallError, Request)>> {
@@ -658,17 +689,48 @@ impl<H: HttpPost> RpcPool<H> {
             return fail(req, CallError::Other("result is not an array".into()));
         };
         req.total_logs = Some(logs.len());
-        req.canary_logs = logs
+        req.canary_logs = logs.iter().filter(|l| self.is_canary(l)).count();
+        // Decided on the asked range: halves of a split are proven like the range.
+        let quiet = asked.1 - asked.0 + 1 >= self.canary_min_blocks && req.canary_logs == 0;
+        // A canary log shows the node serves our topics, not that it has reached the end of
+        // the range: that takes a log, of any contract, in the last block asked for.
+        let newest = logs
             .iter()
-            .filter(|l| {
-                l["address"]
-                    .as_str()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&self.canary))
-            })
-            .count();
-        if t - f + 1 >= self.canary_min_blocks && req.canary_logs == 0 {
+            .filter_map(|l| parse_quantity(&l["blockNumber"]))
+            .filter(|n| (f..=t).contains(n))
+            .max();
+        let near_head = self.head.load(Ordering::Relaxed).saturating_sub(t) <= NEAR_HEAD_BLOCKS;
+        let mut end = t;
+        let mut quorum = quiet;
+        if newest != Some(t) {
+            if !near_head {
+                quorum = true;
+            } else {
+                match newest {
+                    // Stopping early leaves a hole unless this is the end of what was asked.
+                    Some(n) if t == asked.1 => end = n,
+                    Some(_) => {
+                        return fail(
+                            req,
+                            CallError::Other(
+                                "no log in the last block of an inner piece near the head".into(),
+                            ),
+                        );
+                    }
+                    None => {
+                        return fail(
+                            req,
+                            CallError::Other(
+                                "no canary or any other log, too near the head to confirm".into(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if quorum {
             match self
-                .confirm_empty_canary(ep, f, t, topics, &logs, validate)
+                .confirm_by_quorum(ep, f, t, topics, &logs, validate)
                 .await
             {
                 Some(peer) => {
@@ -677,17 +739,21 @@ impl<H: HttpPost> RpcPool<H> {
                         to = t,
                         endpoint = %redact_url(&ep.url),
                         peer = %redact_url(&peer),
-                        "canary quiet; independent endpoint returned the same logs"
+                        "range not proven alone; independent endpoint returned the same logs"
                     );
                     req.confirmed_by = Some(peer);
                 }
                 None => {
+                    let missing = if quiet {
+                        "no canary pair returned logs"
+                    } else {
+                        "no log in the last block"
+                    };
                     return fail(
                         req,
-                        CallError::Other(
-                            "canary pair returned no logs; no independent endpoint confirmed the range"
-                                .into(),
-                        ),
+                        CallError::Other(format!(
+                            "{missing}; no independent endpoint confirmed the range"
+                        )),
                     );
                 }
             }
@@ -695,15 +761,17 @@ impl<H: HttpPost> RpcPool<H> {
         if let Err(m) = validate(&logs) {
             return fail(req, CallError::Other(m));
         }
+        req.to_block = end;
         req.accepted = true;
         req.logs = logs;
         Ok(req)
     }
 
-    /// Confirms a canary-empty answer by asking another endpoint, run by a different
-    /// operator, for the same range. Accepted only when both return the same canonical log
-    /// set: a quiet canary and a node that silently drops logs look identical alone.
-    async fn confirm_empty_canary(
+    /// Confirms an answer that does not prove itself (quiet canary, or an empty last block
+    /// far below the head) by asking another endpoint, run by a different operator, for the
+    /// same range. Accepted only when both return the same canonical log set: alone, a quiet
+    /// range and a node that silently drops logs look identical.
+    async fn confirm_by_quorum(
         &self,
         ep: &Endpoint,
         f: u64,
@@ -750,7 +818,7 @@ impl<H: HttpPost> RpcPool<H> {
                         to = t,
                         endpoint = %redact_url(&ep.url),
                         peer = %redact_url(&peer.url),
-                        "canary quiet but the independent endpoint returned different logs; rejecting range"
+                        "independent endpoint returned different logs; rejecting range"
                     );
                     return None;
                 }
@@ -772,11 +840,7 @@ impl<H: HttpPost> RpcPool<H> {
             "fromBlock": hex_quantity(f), "toBlock": hex_quantity(t), "topics": [topics],
         });
         match self.rpc(ep, "eth_getLogs", &json!([filter])).await {
-            Ok(Value::Array(a)) => a.iter().any(|l| {
-                l["address"]
-                    .as_str()
-                    .is_some_and(|x| x.eq_ignore_ascii_case(&self.canary))
-            }),
+            Ok(Value::Array(a)) => a.iter().any(|l| self.is_canary(l)),
             _ => false,
         }
     }
@@ -930,7 +994,7 @@ mod tests {
                 min_interval_ms: 0,
             },
         ];
-        let pool = RpcPool::new(Failing, &eps, "0x00", 1);
+        let pool = RpcPool::new(Failing, &eps, &["0x00".to_owned()], 1);
 
         let err = pool.call("eth_chainId", json!([])).await.unwrap_err();
 
