@@ -1,0 +1,33 @@
+# systemd USER unit for the forward paper run of `model_signal` (simulated fills, cannot sign).
+#
+# Install (does not need root), from the repository root:
+#   D=~/.local/share/cryptobot
+#   mkdir -p $D/paper-config $D/models/2dc19c2f79b9-fold_3
+#   cp config/{sim,risk,strategies,features,alerts}.toml $D/paper-config/
+#   cp research/artifacts/2dc19c2f79b9/fold_3/model.{onnx,json} $D/models/2dc19c2f79b9-fold_3/
+# Then change two values in $D/paper-config:
+#   sim.toml     latency_blocks = 40      (18 s: our data reaches the store 14 s late at the median)
+#   alerts.toml  stall_after_secs = 2700  (must exceed --lag-secs)
+#   cp deploy/cryptobot-paper.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cryptobot-paper
+# Follow it:  ~/.local/share/cryptobot/bin/cryptobot status
+#
+# --lag-secs 1500: Binance bars are stored up to 21 minutes late, and a row that arrives after
+# its window is never delivered. Fills are simulated at event time, so the wait only delays the
+# report. --from is the end of the model's dataset: a restart replays from there into a new run
+# folder, so no position is lost.
+[Unit]
+Description=cryptobot paper run (model_signal, simulated fills)
+After=cryptobot-collect.service
+
+[Service]
+ExecStart=%h/.local/share/cryptobot/bin/cryptobot paper --strategy model_signal --model-dir %h/.local/share/cryptobot/models/2dc19c2f79b9-fold_3 --config-dir %h/.local/share/cryptobot/paper-config --data-dir %h/.local/share/cryptobot --from 2026-12-22T00:00:00Z --lag-secs 1500
+Restart=on-failure
+RestartSec=60
+Nice=10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

@@ -51,6 +51,20 @@ inspected the loop treats the switch as set. The daily loss lock (`risk.toml`
    (the book lives in memory), so a restart starts flat; the old run's audit log stays as it was.
 3. Check the collector first (`systemctl --user status cryptobot-collect`, `cryptobot data report`).
 
+## Forward run as a service
+
+`deploy/cryptobot-paper.service` runs `model_signal` (fold 3 of dataset `2dc19c2f79b9`) from
+2026-12-22T00:00Z, the end of its dataset. Its header has the install steps and explains the two
+values that differ from `config/`: `latency_blocks = 40` and `stall_after_secs = 2700`.
+
+- Follow: `cryptobot status`. Stop for good: `systemctl --user disable --now cryptobot-paper`.
+- Decisions show up about 25 minutes after the fact (`--lag-secs 1500`): Binance bars reach the
+  store up to 21 minutes late, and later rows would be dropped. Fills are simulated at event time,
+  so results are not affected.
+- A restart replays from the start into a new run folder: about 18 s per hour of data.
+- `paper-compare` needs the same `--config-dir` and `--model-dir` as the service.
+- It cannot show how the token's operator would react to a real buy.
+
 ## Compare with replay
 
 `cryptobot paper-compare --run-dir <run folder>` replays the run's strategy over the same span

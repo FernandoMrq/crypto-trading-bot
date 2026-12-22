@@ -1,7 +1,7 @@
 ---
 state: em andamento
-next_step: "Rust port in progress: model_signal paper wiring and bounded Laya advisor with local HTTP backend landed; wire in-process laya-rust/ONNX after a promoted checkpoint"
-blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
+next_step: "Review the forward paper run (cryptobot-paper) after 30 closed trades; reduce the 14 s data delay only if it survives"
+blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-22
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
@@ -39,6 +39,12 @@ Offline simulation only; locked holdout untouched, no fork or live test.
 |---|---|
 | New coins (`model_signal` retrained, 29 days) | **`not established`**: out of sample +1.16 mBNB per 10 mBNB buy [+0.78, +1.53] over 1,456 attempts, but it fails the cost rule (20-block latency, 5% extra slippage, 20% tax), and 1,438 of the 1,456 bought pairs lose over 80% of liquidity within an hour. Details: `research/newcoins-scenarios.md`. |
 | Day trade (60-minute model, Binance pairs) | **no edge**: -28.6 bps per trade [-41.0, -14.5] over 601 trades. Details: `research/daytrade-scenarios.md`. |
+
+**Forward paper run (started 2026-12-22, service `cryptobot-paper`):** `model_signal` on data after
+its dataset, simulated fills, 40-block latency instead of 4. Reason: pair events reach the store
+14.4 s after the block at the median (25 s at p75, 132 s at p90; 160,947 rows over 3 h, catch-ups
+included), about 32 blocks, and the study's edge was already not distinguishable from zero at 20.
+Review once at least 30 trades have closed. Operation: `ops/runbook.md`.
 
 ## Open cards
 
