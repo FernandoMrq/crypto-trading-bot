@@ -1,3 +1,8 @@
 # Public market data only; no credentials belong in this file.
-symbols = ["BNBUSDT", "BTCUSDT", "ETHUSDT", "CAKEUSDT"]
+symbols = ["BNBUSDT", "BTCUSDT", "ETHUSDT", "CAKEUSDT", "SOLUSDT", "XRPUSDT"]
 interval = "1m"
+
+# 1s is ~60x the rows of 1m, so it starts later.
+[[extra]]
+interval = "1s"
+from = "2026-12"

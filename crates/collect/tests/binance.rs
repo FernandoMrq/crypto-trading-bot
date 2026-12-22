@@ -270,3 +270,28 @@ async fn rest_tail_never_stores_an_unclosed_bar() {
     assert!(rest.iter().all(|k| k.close_time_ms < until));
     assert_eq!(klines(&store, KlineSource::Archive).len(), 1440);
 }
+
+#[tokio::test]
+async fn extra_interval_is_collected_from_its_own_month() {
+    let cfg = Config::from_toml(
+        "symbols = [\"BNBUSDT\"]\ninterval = \"1m\"\n[[extra]]\ninterval = \"1s\"\nfrom = \"2025-02\"",
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let http = Fake::default();
+    // 2025-03-01T00:00:00Z
+    collect_binance(&store, &http, &cfg, (2025, 1), 1_740_787_200_000)
+        .await
+        .unwrap();
+    let base = "https://data.binance.vision/data/spot/monthly/klines/BNBUSDT";
+    assert_eq!(http.count(&format!("{base}/1m/BNBUSDT-1m-2025-01.zip")), 1);
+    assert_eq!(http.count(&format!("{base}/1s/BNBUSDT-1s-2025-02.zip")), 1);
+    assert_eq!(http.count(&format!("{base}/1s/BNBUSDT-1s-2025-01.zip")), 0);
+    assert!(
+        Config::from_toml(
+            "symbols = []\ninterval = \"1m\"\n[[extra]]\ninterval = \"1s\"\nfrom = \"x\""
+        )
+        .is_err()
+    );
+}

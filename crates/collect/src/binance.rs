@@ -34,6 +34,16 @@ const MAX_CSV_BYTES: u64 = 512 * 1024 * 1024;
 pub struct Config {
     pub symbols: Vec<String>,
     pub interval: String,
+    /// Additional intervals of the same symbols, each with its own first month.
+    #[serde(default)]
+    pub extra: Vec<Extra>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Extra {
+    pub interval: String,
+    /// `YYYY-MM`.
+    pub from: String,
 }
 
 impl Config {
@@ -44,6 +54,13 @@ impl Config {
                 "unsupported interval {:?}",
                 cfg.interval
             )));
+        }
+        if let Some(bad) = cfg
+            .extra
+            .iter()
+            .find(|e| interval_ms(&e.interval).is_none() || parse_month(&e.from).is_none())
+        {
+            return Err(CollectError::Config(format!("invalid extra {bad:?}")));
         }
         // Symbols end up in URLs and file names.
         if let Some(bad) = cfg.symbols.iter().find(|s| {
@@ -178,33 +195,33 @@ pub async fn collect_binance<H: HttpGet>(
     from_month: (i32, u32),
     until_ms: i64,
 ) -> Result<Summary> {
-    let step = interval_ms(&config.interval)
-        .ok_or_else(|| CollectError::Config(format!("unsupported interval {}", config.interval)))?;
+    let mut series = vec![(config.interval.as_str(), from_month)];
+    for e in &config.extra {
+        let from = parse_month(&e.from)
+            .ok_or_else(|| CollectError::Config(format!("invalid month {}", e.from)))?;
+        series.push((e.interval.as_str(), from));
+    }
     let mut summary = Summary::default();
-    for symbol in &config.symbols {
-        for archive in plan_archives(symbol, &config.interval, from_month, until_ms) {
-            fetch_archive(
+    for (interval, from_month) in series {
+        let step = interval_ms(interval)
+            .ok_or_else(|| CollectError::Config(format!("unsupported interval {interval}")))?;
+        for symbol in &config.symbols {
+            for archive in plan_archives(symbol, interval, from_month, until_ms) {
+                fetch_archive(store, http, &archive, interval, until_ms, &mut summary).await?;
+            }
+            let floor = month_start_ms(from_month.0, from_month.1);
+            collect_tail(
                 store,
                 http,
-                &archive,
-                &config.interval,
+                symbol,
+                interval,
+                step,
+                floor,
                 until_ms,
                 &mut summary,
             )
             .await?;
         }
-        let floor = month_start_ms(from_month.0, from_month.1);
-        collect_tail(
-            store,
-            http,
-            symbol,
-            &config.interval,
-            step,
-            floor,
-            until_ms,
-            &mut summary,
-        )
-        .await?;
     }
     Ok(summary)
 }
