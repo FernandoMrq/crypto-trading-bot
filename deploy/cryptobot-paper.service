@@ -17,6 +17,8 @@
 # its window is never delivered. Fills are simulated at event time, so the wait only delays the
 # report. --from is the end of the model's dataset: a restart replays from there into a new run
 # folder, so no position is lost.
+# CPUQuota: the feed never sleeps while one read (12 s of CPU) outlasts the clock; remove the
+# limit once reads are cheap, because it also slows the replay after a restart.
 [Unit]
 Description=cryptobot paper run (model_signal, simulated fills)
 After=cryptobot-collect.service
@@ -26,6 +28,7 @@ ExecStart=%h/.local/share/cryptobot/bin/cryptobot paper --strategy model_signal 
 Restart=on-failure
 RestartSec=60
 Nice=10
+CPUQuota=25%
 KillSignal=SIGTERM
 TimeoutStopSec=120
 
