@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Review the forward paper run (cryptobot-paper) after 30 closed trades; reduce the 14 s data delay only if it survives"
+next_step: "Review the forward paper run (cryptobot-paper) from 2026-12-27 (5 full days and 30 closed trades); reduce the 14 s data delay only if it survives"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-22
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
@@ -44,7 +44,7 @@ Offline simulation only; locked holdout untouched, no fork or live test.
 its dataset, simulated fills, 40-block latency instead of 4. Reason: pair events reach the store
 14.4 s after the block at the median (25 s at p75, 132 s at p90; 160,947 rows over 3 h, catch-ups
 included), about 32 blocks, and the study's edge was already not distinguishable from zero at 20.
-Review once at least 30 trades have closed. Operation: `ops/runbook.md`.
+Review from 2026-12-27, with 5 full days and at least 30 closed trades. Operation: `ops/runbook.md`.
 
 ## Open cards
 
