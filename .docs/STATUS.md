@@ -2,7 +2,7 @@
 state: em andamento
 next_step: "Rust port in progress: model_signal paper wiring and bounded Laya advisor with local HTTP backend landed; wire in-process laya-rust/ONNX after a promoted checkpoint"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
-updated: 2026-12-21
+updated: 2026-12-22
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
 ---
@@ -30,6 +30,15 @@ Laya and strategy evaluations are recorded. Four plans run in order:
 | Laya | **`insufficient data`**: gate counts 6 of 5,000 trainable items with sanitized text (2 win / 1 loss / 3 unsellable); no dry-run, fine-tune or variant comparison was run. |
 | Strategy | **`insufficient data`** overall: H1 survival screen `insufficient data` (sparse snapshots); H2/H3 flow/buyer `not supported` (0 of 3 folds beat baseline on Brier, EV and realized net). Offline evidence only; locked holdout untouched. |
 | Rust port | In progress after operator approval: `model_signal` runs in `paper`/`paper-compare` with model id in status/audit; bounded Laya advisor core (state parity, cache, timeout, veto-only) and local HTTP `/v1/systemone` backend with CLI flags are landed; in-process `laya-rust`/ONNX and checkpoint wiring wait for a promoted checkpoint. |
+
+## Scenario evaluations (2026-12-22)
+
+Offline simulation only; locked holdout untouched, no fork or live test.
+
+| Area | Result |
+|---|---|
+| New coins (`model_signal` retrained, 29 days) | **`not established`**: out of sample +1.16 mBNB per 10 mBNB buy [+0.78, +1.53] over 1,456 attempts, but it fails the cost rule (20-block latency, 5% extra slippage, 20% tax), and 1,438 of the 1,456 bought pairs lose over 80% of liquidity within an hour. Details: `research/newcoins-scenarios.md`. |
+| Day trade (60-minute model, Binance pairs) | **no edge**: -28.6 bps per trade [-41.0, -14.5] over 601 trades. Details: `research/daytrade-scenarios.md`. |
 
 ## Open cards
 
