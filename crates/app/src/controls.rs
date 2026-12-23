@@ -473,11 +473,14 @@ fn confirmation(action: Action, snapshot: Option<&Snapshot>, now_ms: i64) -> Vec
         .and_then(|l| l.run.as_ref());
     let replay = match run {
         Some(run) => format!(
-            "repete o período desde {} antes de acompanhar ao vivo ({})",
+            "reconstrói o histórico desde {} antes de acompanhar ao vivo: leva alguns \
+             minutos ({})",
             health::when(run.from_ms),
             replay_time(run.from_ms, now_ms)
         ),
-        None => "repete o período desde o início antes de acompanhar ao vivo".to_owned(),
+        None => "reconstrói o histórico desde o início antes de acompanhar ao vivo: leva \
+                 alguns minutos"
+            .to_owned(),
     };
     let mut lines = match action {
         Action::Pause => Vec::new(),
@@ -492,7 +495,8 @@ fn confirmation(action: Action, snapshot: Option<&Snapshot>, now_ms: i64) -> Vec
                 "A execução atual termina: nada é comprado nem vendido enquanto o robô estiver \
                  parado, e as posições abertas dela ficam sem venda."
                     .to_owned(),
-                "Ao iniciar de novo, uma nova execução repete o período desde o começo.".to_owned(),
+                "Ao iniciar de novo, uma nova execução reconstrói o histórico desde o começo."
+                    .to_owned(),
             ];
             let service = snapshot.and_then(|s| s.paper.as_ref());
             if service.is_some_and(|s| s.unit_file_state == "enabled") {
@@ -763,5 +767,27 @@ mod tests {
     fn the_restart_time_grows_with_the_replayed_period() {
         assert_eq!(replay_time(0, 0), "cerca de 1 min");
         assert_eq!(replay_time(0, 36 * 3_600_000), "cerca de 7 min");
+    }
+
+    #[test]
+    fn starting_and_restarting_say_the_history_is_rebuilt_from_its_start() {
+        let mut snapshot = crate::health::tests::healthy();
+        snapshot.ledger = Some(std::sync::Arc::new(crate::audit::tests::fixture()));
+        let from = snapshot
+            .ledger
+            .as_ref()
+            .unwrap()
+            .run
+            .as_ref()
+            .unwrap()
+            .from_ms;
+        let said = format!("reconstrói o histórico desde {}", health::when(from));
+        for action in [Action::Start, Action::Restart] {
+            let lines = confirmation(action, Some(&snapshot), from).join(" ");
+            assert!(
+                lines.contains(&said) && lines.contains("leva alguns minutos"),
+                "{lines}"
+            );
+        }
     }
 }

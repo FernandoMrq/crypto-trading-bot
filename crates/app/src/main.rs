@@ -4,11 +4,13 @@
 mod audit;
 mod candles;
 mod controls;
+mod detail;
 mod health;
 mod live_gate;
 mod money;
 mod monitor;
 mod system;
+mod wallet;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -174,9 +176,12 @@ fn action_worker<S: System + Send + 'static>(
 
 type ChartSlot = Arc<Mutex<Option<Arc<Chart>>>>;
 
-/// A thread that reads one trade's prices when asked; the newest request wins.
+/// A thread that reads one trade's prices when asked, and another that then looks up the
+/// token's decimals, which takes seconds: the price does not wait for it. In both the newest
+/// request wins.
 fn chart_loader(root: PathBuf, slot: ChartSlot, ctx: egui::Context) -> Sender<Trade> {
     let (requests, inbox) = mpsc::channel::<Trade>();
+    let decimals = decimals_loader(root.clone(), Arc::clone(&slot), ctx.clone());
     std::thread::spawn(move || {
         let cache = PartCache::default();
         while let Ok(mut trade) = inbox.recv() {
@@ -195,7 +200,37 @@ fn chart_loader(root: PathBuf, slot: ChartSlot, ctx: egui::Context) -> Sender<Tr
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Chart {
                 key: monitor::key(&trade),
                 data,
+                decimals: None,
             }));
+            ctx.request_repaint();
+            // Lives as long as this thread.
+            let _ = decimals.send(trade);
+        }
+    });
+    requests
+}
+
+fn decimals_loader(root: PathBuf, slot: ChartSlot, ctx: egui::Context) -> Sender<Trade> {
+    let (requests, inbox) = mpsc::channel::<Trade>();
+    std::thread::spawn(move || {
+        let cache = PartCache::default();
+        while let Ok(mut trade) = inbox.recv() {
+            while let Ok(newer) = inbox.try_recv() {
+                trade = newer;
+            }
+            let started = Instant::now();
+            let decimals = system::token_decimals(&root, &cache, &trade.token, trade.buy.at_ms);
+            eprintln!(
+                "decimals of {}: {decimals:?} in {:?}",
+                trade.token,
+                started.elapsed()
+            );
+            let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            // Another trade may be on screen by now.
+            if let Some(chart) = slot.as_mut().filter(|c| c.key == monitor::key(&trade)) {
+                Arc::make_mut(chart).decimals = Some(decimals);
+            }
+            drop(slot);
             ctx.request_repaint();
         }
     });
@@ -207,6 +242,8 @@ struct App {
     chart: ChartSlot,
     requests: Sender<Trade>,
     stop: StopFlag,
+    /// Where `wallet.jsonl` is.
+    paper: PathBuf,
     wake: Sender<()>,
     actions: Sender<Action>,
     outcomes: Receiver<Outcome>,
@@ -222,6 +259,7 @@ impl App {
         ctx: egui::Context,
     ) -> Self {
         let root = files.data.clone();
+        let paper = root.join("paper");
         let stop = StopFlag::new(&root, &files.repo);
         let view = View {
             controls: controls::View {
@@ -241,6 +279,7 @@ impl App {
             latest,
             chart,
             requests,
+            paper,
             stop,
             wake,
             actions,
@@ -279,6 +318,25 @@ impl App {
             chart.as_deref(),
             now_ms,
         );
+        if let Some(wallet) = self.view.live.wallet.take() {
+            // One short line: written here, so two clicks keep their order.
+            // Beside the run on screen.
+            let folder = if self.view.live.proof {
+                self.paper.with_file_name(system::PROOF_DIR)
+            } else {
+                self.paper.clone()
+            };
+            let written = wallet::append(&folder, now_ms, wallet);
+            self.view.live.wallet_outcome = Some(Outcome {
+                ok: written.is_ok(),
+                text: written.map_or_else(
+                    |e| format!("A carteira não foi salva: {e}"),
+                    |()| "Carteira salva.".to_owned(),
+                ),
+            });
+            let _ = self.wake.send(());
+            ui.ctx().request_repaint();
+        }
         if let Some(trade) = self.view.live.wanted.take() {
             // The loader lives as long as the window.
             let _ = self.requests.send(trade);
@@ -471,7 +529,12 @@ fn top_bar(ui: &mut Ui, snapshot: Option<&Snapshot>, currency: &mut Currency, no
                     || "Agora · sem dados".to_owned(),
                     |(ledger, amounts)| exposure(ledger, amounts, amounts.shown(*currency)),
                 );
-            ui.label(RichText::new(now).color(TEXT).size(14.0));
+            // While it replays, the positions are those of a past moment: not "now".
+            if snapshot.is_none_or(|s| s.rebuild.is_none()) {
+                // Cut short where the left side needs the room, never drawn over it.
+                let now = RichText::new(now).color(TEXT).size(14.0);
+                ui.add(egui::Label::new(now).truncate());
+            }
         });
     });
 }
@@ -490,10 +553,15 @@ fn exposure(ledger: &audit::Ledger, amounts: &Amounts, currency: Currency) -> St
 /// How old the newest event is, amber when the health screen would call it late.
 fn freshness(ui: &mut Ui, snapshot: &Snapshot, now_ms: i64) {
     let late = health::newest_event(snapshot, now_ms).state != State::Ok;
-    let text = snapshot.newest_event_ms.map_or_else(
-        || "Sem dados de mercado".to_owned(),
-        |ms| format!("Dados há {}", health::duration(now_ms.saturating_sub(ms))),
-    );
+    let age = |ms: i64| health::duration(now_ms.saturating_sub(ms));
+    let text = if let Some(since) = health::collector_restart(snapshot, now_ms) {
+        format!("Coletor reiniciando há {}", age(since))
+    } else {
+        snapshot.newest_event_ms.map_or_else(
+            || "Sem dados de mercado".to_owned(),
+            |ms| format!("Dados há {}", age(ms)),
+        )
+    };
     let color = if late { AMBER } else { MUTED };
     ui.label(RichText::new(text).color(color).size(13.0));
 }
@@ -721,14 +789,17 @@ mod tests {
 
     /// 600 USDT per BNB at the instant of every amount the ledger holds.
     fn priced(ledger: &audit::Ledger) -> money::Prices {
-        let settled = ledger.results.iter().map(|(at, _)| *at);
+        let settled = ledger.results.iter().map(|r| r.at_ms);
         let closed = ledger.trades.iter().map(|t| t.sell.at_ms);
         let entries = ledger
             .book
             .positions()
             .filter_map(|p| ledger.entry(&p.pair).map(|leg| leg.at_ms));
         let decided = ledger.decisions.iter().map(|d| d.at_ms);
+        // The wallet's starting value is priced at the start of the run.
+        let started = ledger.run.iter().map(|run| run.from_ms);
         settled
+            .chain(started)
             .chain(closed)
             .chain(entries)
             .chain(decided)
@@ -741,7 +812,10 @@ mod tests {
         if let Some(run) = snapshot.run.as_mut() {
             run.day_start_ms = audit::tests::FIXTURE_DAY_START;
         }
-        snapshot.amounts = Some(Arc::new(money::convert(&ledger, Some(prices))));
+        let all = money::convert(&ledger, Some(prices), money::Start::default(), None);
+        snapshot.amounts = Some(Arc::new(all));
+        let stored = wallet::Stored::default();
+        snapshot.book = Some(Arc::new(wallet::book(&ledger, stored, Some(prices), None)));
         snapshot.ledger = Some(Arc::new(ledger));
         snapshot
     }
@@ -779,7 +853,7 @@ mod tests {
 
     fn open_newest_trade(screen: &mut Harness<'_, View>) {
         screen
-            .get_all_by_label_contains("Ver o preço do trade")
+            .get_all_by_label_contains("Ver detalhes do trade")
             .next()
             .unwrap()
             .click();
@@ -817,8 +891,10 @@ mod tests {
     fn gains_losses_and_what_is_left_add_up_in_usdt() {
         let mut ledger = audit::tests::fixture();
         // Gas of an order that bought nothing: 0.0003 BNB, 0.18 USDT.
-        let last = ledger.results.last().unwrap().0;
-        ledger.results.push((last, -300_000_000_000_000));
+        let last = ledger.results.last().unwrap().at_ms;
+        ledger
+            .results
+            .push(audit::tests::settled(last, -300_000_000_000_000));
 
         let screen = live_over(ledger, None);
 
@@ -840,22 +916,62 @@ mod tests {
         // Once: the current day is not repeated among the earlier ones.
         screen.get_by_label("+3,43 USDT");
         tab(&mut screen, "Trades fechados");
-        let drained = "queda de liquidez · liquidez retirada: perda total";
-        assert_eq!(screen.query_all_by_label(drained).count(), 2);
         let newest = trades.last().unwrap();
         open_newest_trade(&mut screen);
 
+        // The chart of the whole run stays; the price is read inside the details.
+        screen.get_by_label("Resultado acumulado (USDT)");
         screen.get_by_label("Carregando o preço…");
-        screen.get_by_label("1 BNB = 600,00 USDT na saída");
+        screen.get_by_label("Motivo da saída");
+        screen.get_by_label_contains("(1 BNB = 600,00 USDT)");
         assert_eq!(screen.state().live.wanted.as_ref(), Some(newest));
-        // The first button is the one beside the chart title.
-        screen.get_all_by_label("copiar").next().unwrap().click();
+        screen.get_by_label("copiar").click();
         screen.step();
         let copied = egui::OutputCommand::CopyText(newest.pair.clone());
         assert!(screen.output().platform_output.commands.contains(&copied));
-        screen.get_by_label("Voltar ao resultado").click();
+        screen.get_by_label("Fechar").click();
         screen.run();
-        screen.get_by_label("Resultado acumulado (USDT)");
+        assert!(screen.query_by_label("Fechar").is_none());
+    }
+
+    #[test]
+    fn every_list_opens_its_rows_and_feedback_is_in_the_clicks_own_frame() {
+        let mut ledger = audit::tests::fixture();
+        // Leave one position open: the first buy alone.
+        let buy = audit::tests::FIXTURE
+            .lines()
+            .find(|l| l.contains(r#""kind":"fill""#) && l.contains(r#""side":"buy""#))
+            .unwrap();
+        ledger.apply(&buy.replace("0x62bd3d6da2872c580b8b11337a68cd78b81fb673", "0xopen"));
+        for (name, row, shown) in [
+            (
+                "Decisões de compra",
+                "Ver detalhes da decisão",
+                "Valor da ordem",
+            ),
+            (
+                "Trades fechados",
+                "Ver detalhes do trade",
+                "Resultado simulado",
+            ),
+            ("Posições abertas", "Ver detalhes da posição", "Aberta há"),
+        ] {
+            let mut screen = live_over(ledger.clone(), None);
+            tab(&mut screen, name);
+            screen
+                .get_all_by_label_contains(row)
+                .next()
+                .unwrap()
+                .click();
+            // One frame for the press, one for the release: no later repaint.
+            screen.step();
+            screen.step();
+            screen.get_by_label("Fechar");
+            assert!(screen.query_all_by_label(shown).count() > 0, "{name}");
+            screen.key_press(egui::Key::Escape);
+            screen.run();
+            assert!(screen.query_by_label("Fechar").is_none(), "{name}");
+        }
     }
 
     #[test]
@@ -863,9 +979,6 @@ mod tests {
         let mut screen = live(None);
         for name in ["Decisões de compra", "Trades fechados", "Posições abertas"] {
             tab(&mut screen, name);
-            if name == "Trades fechados" {
-                open_newest_trade(&mut screen);
-            }
             let in_usdt = texts(&screen);
             screen
                 .get_by_role_and_label(egui::Role::RadioButton, "BNB")
@@ -892,7 +1005,7 @@ mod tests {
     fn a_settlement_without_a_price_leaves_the_whole_screen_in_bnb() {
         let mut ledger = audit::tests::fixture();
         let prices = priced(&ledger);
-        ledger.results.insert(0, (1, -1));
+        ledger.results.insert(0, audit::tests::settled(1, -1));
 
         let mut screen = live_priced(ledger, &prices, None);
         for name in ["Decisões de compra", "Trades fechados", "Posições abertas"] {
@@ -915,8 +1028,8 @@ mod tests {
         let mut ledger = audit::Ledger::default();
         // +0,010 BNB at 400 and -0,009 at 500: up 0,001 BNB, down 0,50 USDT.
         ledger.results = vec![
-            (1_000_000, 10_000_000_000_000_000),
-            (2_000_000, -9_000_000_000_000_000),
+            audit::tests::settled(1_000_000, 10_000_000_000_000_000),
+            audit::tests::settled(2_000_000, -9_000_000_000_000_000),
         ];
         let says = "O sinal muda entre USDT e BNB porque cada trade usa a cotação da sua hora.";
         let turned = money::Prices::from([(1_000_000, 400.0), (2_000_000, 500.0)]);
@@ -931,37 +1044,27 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_closed_trades_forgets_the_selected_one() {
-        let mut screen = live(None);
-        tab(&mut screen, "Trades fechados");
-        open_newest_trade(&mut screen);
-        screen.get_by_label("Voltar ao resultado");
-
-        tab(&mut screen, "Posições abertas");
-
-        assert!(screen.query_by_label("Voltar ao resultado").is_none());
-        tab(&mut screen, "Trades fechados");
-        assert!(screen.query_by_label("Voltar ao resultado").is_none());
-    }
-
-    #[test]
     fn a_trade_opens_from_the_keyboard_and_escape_closes_it() {
         let mut screen = live(None);
         tab(&mut screen, "Trades fechados");
         screen
-            .get_all_by_label_contains("Ver o preço do trade")
+            .get_all_by_label_contains("Ver detalhes do trade")
             .next()
             .unwrap()
             .focus();
         screen.run();
         screen.key_press(egui::Key::Enter);
         screen.run();
-        screen.get_by_label("Voltar ao resultado");
+        screen.get_by_label("Fechar");
 
         screen.key_press(egui::Key::Escape);
         screen.run();
 
-        assert!(screen.query_by_label("Voltar ao resultado").is_none());
+        assert!(screen.query_by_label("Fechar").is_none());
+        // The keyboard is still on the row.
+        screen.key_press(egui::Key::Enter);
+        screen.run();
+        screen.get_by_label("Fechar");
     }
 
     #[test]
@@ -987,7 +1090,7 @@ mod tests {
     /// The fixture's trades over and over, each closing a second after the one before.
     fn many_trades(count: usize) -> audit::Ledger {
         let mut ledger = audit::tests::fixture();
-        let first = ledger.results.last().unwrap().0;
+        let first = ledger.results.last().unwrap().at_ms;
         ledger.trades = ledger
             .trades
             .iter()
@@ -1006,7 +1109,7 @@ mod tests {
     /// The names of the trade rows wholly inside the window.
     fn rows_in_view(screen: &Harness<'_, View>) -> Vec<String> {
         screen
-            .query_all_by_label_contains("Ver o preço do trade")
+            .query_all_by_label_contains("Ver detalhes do trade")
             .filter(|row| row.rect().bottom() <= 750.0)
             .filter_map(|row| row.accesskit_node().label())
             .collect()
@@ -1021,7 +1124,7 @@ mod tests {
         // Focus walks down the list, which scrolls after it.
         for _ in 0..6 {
             screen
-                .get_all_by_label_contains("Ver o preço do trade")
+                .get_all_by_label_contains("Ver detalhes do trade")
                 .last()
                 .unwrap()
                 .focus();
@@ -1081,6 +1184,7 @@ mod tests {
         let mut screen = live_over(ledger, None);
 
         tab(&mut screen, &format!("Trades fechados ({count})"));
+        open_newest_trade(&mut screen);
 
         assert_eq!(screen.query_all_by_label("copiar").count(), 0);
         assert!(screen.query_all_by_label("não copiável").count() > 0);
@@ -1461,5 +1565,121 @@ mod tests {
         });
 
         assert_eq!(missing, Vec::<char>::new());
+    }
+
+    /// The live screen with the run 21 hours behind its delay.
+    fn rebuilding() -> Snapshot {
+        let ledger = audit::tests::fixture();
+        let prices = priced(&ledger);
+        let mut snapshot = live_snapshot(ledger, &prices);
+        snapshot.rebuild = Some(health::Rebuild {
+            at_ms: Some(NOW - 21 * 3_600_000),
+            left_ms: 21 * 3_600_000,
+            eta_ms: Some(200_000),
+            done: 0.5,
+        });
+        snapshot.total_differs_since = Some(NOW - 3_600_000);
+        snapshot
+    }
+
+    #[test]
+    fn the_live_screen_says_it_is_rebuilding_up_to_when_and_how_long_is_left() {
+        let screen = live_screen(rebuilding());
+
+        let at = health::when(NOW - 21 * 3_600_000);
+        screen.get_by_label_contains(&format!("Reconstruindo o histórico: chegou a {at}"));
+        screen.get_by_label_contains("faltam 21 h de histórico · cerca de 4 min");
+        screen.get_by_label("reconstruindo");
+        assert!(screen.query_by_label_contains("Agora ·").is_none());
+        // Nothing is called wrong meanwhile.
+        assert!(screen.query_by_label_contains("difere do status").is_none());
+    }
+
+    #[test]
+    fn the_top_bar_says_the_collector_is_restarting() {
+        let mut snapshot = healthy();
+        snapshot.newest_event_ms = Some(NOW - 100_000);
+        snapshot.collector.as_mut().unwrap().since_ms = Some(NOW - 80_000);
+
+        let screen = render(snapshot);
+
+        screen.get_by_label("Coletor reiniciando há 80 s");
+        assert!(screen.query_by_label_contains("Dados há").is_none());
+    }
+
+    #[test]
+    fn a_reset_that_emptied_the_screen_says_so_and_offers_to_undo_it() {
+        let since_ms = NOW - 600_000;
+        let before = wallet::Wallet::default();
+        let mut snapshot = live_screen_reset(since_ms);
+        let mut screen = live_screen(snapshot.clone());
+        let said = format!(
+            "Carteira zerada em {}: só contam os trades a partir daí; os anteriores \
+             continuam guardados.",
+            health::when(since_ms)
+        );
+        for name in ["Decisões de compra", "Trades fechados", "Posições abertas"] {
+            tab(&mut screen, name);
+            // The curve and the list.
+            assert_eq!(screen.query_all_by_label(&said).count(), 2, "{name}");
+        }
+        // The header's button, the curve's and the list's.
+        assert_eq!(screen.query_all_by_label("Desfazer").count(), 3);
+        screen.get_all_by_label("Desfazer").last().unwrap().click();
+        screen.run();
+        assert_eq!(screen.state().live.wallet, Some(before));
+
+        snapshot.rebuild = rebuilding().rebuild;
+        let screen = live_screen(snapshot);
+        let later = "Os novos trades aparecem depois que o histórico for reconstruído.";
+        assert_eq!(screen.query_all_by_label_contains(later).count(), 2);
+    }
+
+    /// The fixture run under a wallet reset after everything in it.
+    fn live_screen_reset(since_ms: i64) -> Snapshot {
+        let ledger = audit::tests::fixture();
+        let prices = priced(&ledger);
+        let stored = wallet::Stored {
+            wallet: wallet::Wallet {
+                since_ms,
+                ..wallet::Wallet::default()
+            },
+            previous: Some(wallet::Wallet::default()),
+            error: None,
+        };
+        let mut snapshot = live_snapshot(ledger.clone(), &prices);
+        snapshot.book = Some(Arc::new(wallet::book(&ledger, stored, Some(&prices), None)));
+        snapshot
+    }
+
+    /// A run folder as the bot leaves it, with the recorded run's log.
+    fn write_run(folder: &Path) {
+        std::fs::create_dir_all(folder).unwrap();
+        let mut status = healthy().run.unwrap();
+        status.updated_ms = SystemClock.now_ms();
+        status.state = "stopped".into();
+        let status = serde_json::to_string(&status).unwrap();
+        std::fs::write(folder.join("status.json"), status).unwrap();
+        std::fs::write(folder.join("audit.jsonl"), audit::tests::FIXTURE).unwrap();
+    }
+
+    #[test]
+    fn the_second_run_is_watched_on_the_same_screen_with_its_own_wallet() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        write_run(&data.join("paper/1-model_signal"));
+        let alone = window(dir.path(), Hung { reads_too: false }, Screen::Live);
+        assert!(alone.query_by_label("Prova na rede").is_none());
+
+        write_run(&data.join("paper-real"));
+        let mut window = window(dir.path(), Hung { reads_too: false }, Screen::Live);
+        window.get_by_label("Teste principal");
+        window.get_by_label_contains("Dinheiro fictício nas duas");
+        click(&mut window, "Prova na rede");
+        click(&mut window, "Zerar carteira");
+        click(&mut window, "Zerar");
+
+        assert!(data.join("paper-real/wallet.jsonl").is_file());
+        assert!(!data.join("paper/wallet.jsonl").exists());
     }
 }

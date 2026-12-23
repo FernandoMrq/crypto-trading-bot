@@ -589,6 +589,7 @@ pub mod tests {
                 result_wei: 1,
                 exit: "exit:take_profit".into(),
                 outcome: "filled".into(),
+                position: Default::default(),
             })
             .collect();
         Run {

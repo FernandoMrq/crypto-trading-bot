@@ -1,24 +1,27 @@
-//! "Robô ao vivo": the run's totals, its result and days, decisions, trades and the price
-//! chart of one trade. It only draws what the reader and the chart loader already hold.
+//! "Robô ao vivo": the paper wallet, its result and days, and the lists of decisions, trades
+//! and open positions, each row opening its details. It only draws what the reader and the
+//! chart loader already hold.
 
 use std::ops::RangeInclusive;
 
 use bot_core::{PairEvent, PairEventKind};
 use chrono::{DateTime, Local};
 use eframe::egui::{
-    self, Align, Align2, Key, Layout, Pos2, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke,
-    StrokeKind, TextWrapMode, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    self, Align, Align2, Button, Layout, Pos2, Rect, RichText, Role, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, TextWrapMode, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 use egui_plot::{
     AxisHints, GridInput, GridMark, HLine, HoverPosition, LineStyle, MarkerShape, Plot, PlotPoint,
     Points, Text,
 };
 
-use crate::audit::{Ledger, Trade, Verdict};
+use crate::audit::{Ledger, OrderKey, Trade, Verdict};
 use crate::candles::{self, Candle, GAIN, LOSS};
-use crate::controls;
-use crate::health::{self, Snapshot, State, bnb};
-use crate::money::{self, Amounts, Currency, Money, Rates};
+use crate::controls::{self, Outcome};
+use crate::detail;
+use crate::health::{self, Rebuild, Snapshot, State, bnb};
+use crate::money::{self, Amounts, Currency, Money, Rates, RealMoney};
+use crate::wallet::{Book, Wallet};
 use crate::{AMBER, EDGE, MUTED, PANEL, TEXT, card_frame, muted, state_icon};
 
 /// WBNB; the factory orders a pair's tokens by address, which tells which reserve is which.
@@ -29,8 +32,9 @@ const BLOCK_MS: i64 = 450;
 const DIFFERENCE_GRACE_MS: i64 = 30_000;
 const ROW: f32 = 24.0;
 const PLOT_HEIGHT: f32 = 162.0;
-/// The cards beside each other under the summary.
-const BLOCK_HEIGHT: f32 = 240.0;
+const CURVE_HEIGHT: f32 = 136.0;
+/// The cards beside each other under the wallet.
+const BLOCK_HEIGHT: f32 = 196.0;
 const DAYS_WIDTH: f32 = 230.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -44,17 +48,40 @@ pub enum Tab {
 /// Identifies a closed trade: its pair and when it closed.
 pub type TradeKey = (String, i64);
 
+/// What the details window shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opened {
+    Decision(OrderKey),
+    Trade(TradeKey),
+    /// An open position, by its pair and entry instant.
+    Position(String, i64),
+}
+
+/// A question about the wallet, waiting for an answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dialog {
+    Reset,
+    Edit { text: String, error: Option<String> },
+}
+
 #[derive(Default)]
 pub struct View {
     pub tab: Tab,
-    selected: Option<TradeKey>,
-    /// A trade just selected, for the loader to fetch.
+    pub opened: Option<Opened>,
+    /// A trade just opened, for the loader to fetch.
     pub wanted: Option<Trade>,
+    pub dialog: Option<Dialog>,
+    /// A new wallet to write down, picked up by the window.
+    pub wallet: Option<Wallet>,
+    /// How the last write of the wallet ended.
+    pub wallet_outcome: Option<Outcome>,
+    /// The second run is on screen, not the main one.
+    pub proof: bool,
 }
 
 impl View {
-    pub fn select(&mut self, trade: &Trade) {
-        self.selected = Some(key(trade));
+    pub fn open_trade(&mut self, trade: &Trade) {
+        self.opened = Some(Opened::Trade(key(trade)));
         self.wanted = Some(trade.clone());
     }
 }
@@ -78,9 +105,13 @@ pub struct ChartData {
     pub lost: bool,
 }
 
+#[derive(Clone)]
 pub struct Chart {
     pub key: TradeKey,
     pub data: Result<ChartData, String>,
+    /// The token's decimals, from its snapshots: `None` while looked up, `Some(None)` when
+    /// they hold none, and then token amounts are not shown.
+    pub decimals: Option<Option<u8>>,
 }
 
 /// The time span to read for `trade`: the position's life plus a margin on each side.
@@ -239,6 +270,7 @@ pub fn screen(
                 .strong()
                 .color(TEXT),
         );
+        run_selector(ui, view, snapshot.is_some_and(|s| s.proof.is_some()));
         // A pause and a service action have a line each, and leave room for the button.
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - 170.0).max(0.0));
@@ -249,8 +281,20 @@ pub fn screen(
             controls::buy_button(ui, snapshot, controls, now_ms);
         });
     });
-    let data = snapshot.and_then(|s| Some((s, s.ledger.as_deref()?, s.amounts.as_deref()?)));
-    let Some((snapshot, ledger, amounts)) = data else {
+    // The stop button above is the main one's; what follows is the run on screen.
+    let shown = snapshot.map(|s| match s.proof.as_deref() {
+        Some(proof) if view.proof => proof,
+        _ => s,
+    });
+    if let Some(proof) = shown.filter(|_| view.proof) {
+        proof_line(ui, proof, now_ms);
+    }
+    let rebuild = shown.and_then(|s| s.rebuild);
+    if let Some(rebuild) = rebuild {
+        rebuild_line(ui, rebuild);
+    }
+    let data = shown.and_then(|s| Some((s, s.ledger.as_deref()?, s.book.as_deref()?)));
+    let Some((snapshot, log, book)) = data else {
         ui.label(muted(if snapshot.is_none() {
             "Lendo os dados…"
         } else {
@@ -258,40 +302,116 @@ pub fn screen(
         }));
         return;
     };
-    let currency = amounts.shown(*currency);
-    summary(ui, ledger, amounts, currency);
+    let currency = book.amounts.shown(*currency);
+    wallet_card(ui, view, book, currency);
+    // The log against the bot's own status is about the whole run, not about the wallet.
     if let Some(since) = snapshot.total_differs_since
+        && rebuild.is_none()
         && now_ms - since > DIFFERENCE_GRACE_MS
     {
-        difference(ui, snapshot, ledger, currency, now_ms - since);
+        difference(ui, snapshot, log, currency, now_ms - since);
     }
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        view.selected = None;
-    }
-    let selected = view
-        .selected
-        .as_ref()
-        .and_then(|k| ledger.trades.iter().position(|t| &key(t) == k));
     let size = vec2(ui.available_width(), BLOCK_HEIGHT);
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Min), |ui| {
         let left = ui.available_width() - DAYS_WIDTH - ui.spacing().item_spacing.x;
         block(ui, left, |ui| {
-            match selected.and_then(|i| Some((i, ledger.trades.get(i)?))) {
-                Some((i, trade)) => {
-                    let chart = chart.filter(|c| c.key == key(trade));
-                    let result = amounts.trades.get(i).copied().unwrap_or_default();
-                    if price_card(ui, trade, result, currency, chart) {
-                        view.selected = None;
-                    }
-                }
-                None => curve_card(ui, amounts, currency),
-            }
+            curve_card(ui, book, currency, view, rebuild.is_some());
         });
         block(ui, DAYS_WIDTH, |ui| {
-            days(ui, snapshot, amounts, currency);
+            days(ui, snapshot, book, currency);
         });
     });
-    lists(ui, ledger, amounts, currency, view, now_ms);
+    lists(ui, book, currency, view, now_ms, rebuild.is_some());
+    // Drawn last, so a row clicked in this frame has its details in this frame.
+    detail::show(ui.ctx(), book, view, chart, currency, now_ms);
+    detail::wallet_dialog(ui.ctx(), book, view, currency, now_ms);
+}
+
+/// Which run is on screen; nothing without a second one.
+fn run_selector(ui: &mut Ui, view: &mut View, two: bool) {
+    let before = view.proof;
+    view.proof &= two;
+    if two {
+        ui.add_space(8.0);
+        ui.label(muted("Dinheiro fictício nas duas:"));
+        for (proof, name) in [(false, "Teste principal"), (true, "Prova na rede")] {
+            let button = Button::new(name).selected(view.proof == proof);
+            if ui.add(button).clicked() {
+                view.proof = proof;
+            }
+        }
+    }
+    // What was open or asked belongs to the other run.
+    if view.proof != before {
+        view.opened = None;
+        view.wanted = None;
+        view.dialog = None;
+        view.wallet_outcome = None;
+    }
+}
+
+fn proof_line(ui: &mut Ui, proof: &Snapshot, now_ms: i64) {
+    let (state, word) = health::run_state(proof, now_ms);
+    ui.horizontal(|ui| {
+        state_icon(ui, state);
+        ui.label(muted(format!(
+            "Prova na rede ({word}): segunda execução com dinheiro fictício; cada ordem é \
+             conferida na rede e nada é enviado."
+        )));
+    });
+}
+
+/// One line for a run on its way back to the present: how far it got and what is left.
+fn rebuild_line(ui: &mut Ui, rebuild: Rebuild) {
+    let text = rebuild.at_ms.map_or_else(
+        || "Reconstruindo o histórico: lendo o que está gravado.".to_owned(),
+        |at| {
+            let time = rebuild.eta_ms.map_or_else(
+                || "calculando o tempo".to_owned(),
+                |ms| format!("cerca de {} min para terminar", (ms + 59_999) / 60_000),
+            );
+            format!(
+                "Reconstruindo o histórico: chegou a {} · faltam {} de histórico · {time}",
+                health::when(at),
+                health::duration(rebuild.left_ms),
+            )
+        },
+    );
+    ui.horizontal(|ui| {
+        if rebuild.at_ms.is_some() {
+            ui.add(egui::ProgressBar::new(rebuild.done).desired_width(160.0));
+        }
+        ui.add(egui::Label::new(RichText::new(text).color(TEXT).size(14.0)).wrap());
+    });
+}
+
+/// Said where something is empty because the wallet was reset; false when it never was.
+fn reset_note(ui: &mut Ui, book: &Book, view: &mut View, rebuilding: bool) -> bool {
+    let wallet = book.stored.wallet;
+    if wallet.since_ms == 0 {
+        return false;
+    }
+    let said = format!(
+        "Carteira zerada em {}: só contam os trades a partir daí; os anteriores continuam \
+         guardados.",
+        health::when(wallet.since_ms)
+    );
+    ui.add(egui::Label::new(muted(said)).wrap());
+    if rebuilding {
+        let later = "Os novos trades aparecem depois que o histórico for reconstruído.";
+        ui.add(egui::Label::new(muted(later)).wrap());
+    }
+    // Only where going back undoes the reset, not a change of the starting value.
+    let back = book
+        .stored
+        .previous
+        .filter(|p| p.since_ms != wallet.since_ms);
+    if let Some(back) = back
+        && ui.button("Desfazer").clicked()
+    {
+        view.wallet = Some(back);
+    }
+    true
 }
 
 /// A card of the row under the summary; its height does not follow what it holds.
@@ -307,15 +427,14 @@ fn block(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Where the run stands: what is left, what was gained and what was lost.
-fn summary(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency) {
+/// What the wallet started with, holds now, gained, lost and paid in fees.
+fn wallet_card(ui: &mut Ui, view: &mut View, book: &Book, currency: Currency) {
+    let amounts = &book.amounts;
+    let ledger = &book.ledger;
     card_frame(EDGE).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 2.0;
-        let since = ledger.run.as_ref().map_or_else(String::new, |run| {
-            format!(" · desde {}", health::when(run.from_ms))
-        });
-        ui.label(muted(format!("Resultado da execução{since}")));
+        wallet_header(ui, view, book);
         let lost = amounts.net.less_as_shown(amounts.gains);
         let losers = ledger.trades.len() - amounts.winners;
         let net = match amounts.net.units(currency).signum() {
@@ -323,20 +442,54 @@ fn summary(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency) 
             -1 => "Prejuízo líquido",
             _ => "Resultado líquido",
         };
+        // The fifth figure does not fit a narrow window; it joins the line below.
+        let wide = ui.available_width() >= 850.0;
         ui.horizontal_top(|ui| {
-            figure(ui, net, amounts.net, currency, 28.0, None);
-            ui.add_space(36.0);
+            let plain = |money| money::plain(money, currency);
+            let unit = currency.name();
+            let total = format!("{} {unit}", plain(amounts.total));
+            figure(
+                ui,
+                "Total agora",
+                None,
+                total,
+                26.0,
+                "posições ao custo".to_owned(),
+            );
+            ui.add_space(26.0);
+            let back = percent(amounts.net.units(currency), amounts.initial.units(currency));
+            let value = money::named(amounts.net, currency);
+            let sign = Some(amounts.net.units(currency));
+            figure(ui, net, sign, value, 20.0, format!("retorno {back}"));
+            ui.add_space(26.0);
             let closed = plural(ledger.trades.len(), "trade", "trades");
             let note = format!("{} de {closed} com lucro", amounts.winners);
-            figure(ui, "Lucro total", amounts.gains, currency, 20.0, Some(note));
-            ui.add_space(36.0);
+            let value = money::named(amounts.gains, currency);
+            let sign = Some(amounts.gains.units(currency));
+            figure(ui, "Lucro total", sign, value, 20.0, note);
+            ui.add_space(26.0);
             let trades = plural(losers, "trade", "trades");
-            let note = format!("{trades} com prejuízo, mais taxas de ordens que falharam");
-            figure(ui, "Perda total", lost, currency, 20.0, Some(note));
+            let note = format!("{trades} e ordens que falharam");
+            let value = money::named(lost, currency);
+            figure(
+                ui,
+                "Perda total",
+                Some(lost.units(currency)),
+                value,
+                20.0,
+                note,
+            );
+            if wide {
+                ui.add_space(26.0);
+                let fees = format!("{} {unit}", plain(amounts.fees));
+                let note = "de todas as ordens".to_owned();
+                figure(ui, "Taxas de rede", None, fees, 20.0, note);
+            }
         });
+        balances(ui, book, currency, !wide);
         ui.label(muted(match (amounts.rates, currency) {
             (Rates::Ready, Currency::Usdt) => {
-                "Fictício · Cada resultado convertido pelo preço do BNB na hora · \
+                "Fictício · Cada valor convertido pelo preço do BNB na hora · \
                  não inclui a variação do BNB investido"
             }
             (Rates::Ready, Currency::Bnb) => "Fictício · valores exatos do registro, em BNB",
@@ -350,28 +503,116 @@ fn summary(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency) 
     });
 }
 
+/// Since when the wallet counts, and what can be done to it.
+fn wallet_header(ui: &mut Ui, view: &mut View, book: &Book) {
+    ui.horizontal(|ui| {
+        let title = format!("Carteira fictícia · desde {}", health::when(book.from_ms));
+        ui.label(RichText::new(title).color(TEXT).strong());
+        if let Some(error) = &book.stored.error {
+            let said = "A carteira não pôde ser lida: valor padrão.";
+            ui.label(RichText::new(said).color(AMBER).size(13.0))
+                .on_hover_text(error);
+        } else if book.stored.wallet == Wallet::default() {
+            ui.label(muted("valor inicial padrão"));
+        }
+        if let Some(outcome) = &view.wallet_outcome {
+            let color = if outcome.ok { MUTED } else { AMBER };
+            ui.label(RichText::new(&outcome.text).color(color).size(13.0));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().button_padding.y = 3.0;
+            let back = book.stored.previous.filter(|p| *p != book.stored.wallet);
+            if ui.button("Zerar carteira").clicked() {
+                view.dialog = Some(Dialog::Reset);
+            }
+            if ui.button("Alterar valor inicial").clicked() {
+                view.dialog = Some(Dialog::Edit {
+                    text: String::new(),
+                    error: None,
+                });
+            }
+            if let Some(previous) = back
+                && ui.button("Desfazer").clicked()
+            {
+                view.wallet = Some(previous);
+            }
+        });
+    });
+}
+
+/// The wallet's split, what the real network said, and what does not add to it.
+fn balances(ui: &mut Ui, book: &Book, currency: Currency, with_fees: bool) {
+    let amounts = &book.amounts;
+    let written = |money| format!("{} {}", money::plain(money, currency), currency.name());
+    let mut line = format!(
+        "Valor inicial {} · Livre {} · Investido {}",
+        written(amounts.initial),
+        written(amounts.free),
+        written(amounts.invested),
+    );
+    if with_fees {
+        line.push_str(&format!(" · Taxas de rede {}", written(amounts.fees)));
+    }
+    if amounts.real_count == 0 {
+        line.push_str(" · Real na rede: ainda não medido");
+    }
+    ui.label(RichText::new(line).color(TEXT).size(13.0));
+    if amounts.real_count > 0 {
+        let trades = plural(amounts.real_count, "trade medido", "trades medidos");
+        let line = format!(
+            "Real na rede em {trades}: {} · Simulado nos mesmos: {}",
+            money::named(amounts.real, currency),
+            money::named(amounts.real_recorded, currency),
+        );
+        ui.label(RichText::new(line).color(TEXT).size(13.0));
+    }
+    if book.excluded_open > 0 {
+        let positions = plural(book.excluded_open, "posição aberta", "posições abertas");
+        ui.label(muted(format!(
+            "Fora desta carteira: {positions} antes do início dela."
+        )));
+    }
+    let short = amounts.unaffordable.len();
+    if short > 0 {
+        let buys = plural(short, "compra", "compras");
+        let line = format!(
+            "{buys} sem saldo na carteira (marcadas com !): o robô não consulta a carteira."
+        );
+        ui.label(RichText::new(line).color(AMBER).size(13.0));
+    }
+}
+
+/// `part` over `whole` as `+44,6%`; nothing to divide by gives a dash.
+pub fn percent(part: i128, whole: i128) -> String {
+    if whole <= 0 {
+        return "–".to_owned();
+    }
+    let value = part as f64 / whole as f64 * 100.0;
+    let sign = if part > 0 { "+" } else { "" };
+    format!("{sign}{}%", decimal(value, 1))
+}
+
 const SIGN_CHANGES: &str =
     "O sinal muda entre USDT e BNB porque cada trade usa a cotação da sua hora.";
 
-/// One named amount of the summary.
+/// One named amount of the wallet; `direction_of` draws the triangle of a gain or loss.
 fn figure(
     ui: &mut Ui,
     name: &str,
-    money: Money,
-    currency: Currency,
+    direction_of: Option<i128>,
+    value: String,
     size: f32,
-    note: Option<String>,
+    note: String,
 ) {
     ui.vertical(|ui| {
         ui.label(muted(name));
         ui.horizontal(|ui| {
-            direction(ui, money.units(currency));
-            let text = money::named(money, currency);
-            ui.label(RichText::new(text).color(TEXT).size(size));
+            if let Some(units) = direction_of {
+                direction(ui, units);
+            }
+            ui.label(RichText::new(value).color(TEXT).size(size));
         });
-        if let Some(note) = note {
-            ui.label(muted(note));
-        }
+        ui.label(muted(note));
     });
 }
 
@@ -380,7 +621,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// A triangle up for gain, down for loss; the sign beside it says the same.
-fn direction(ui: &mut Ui, units: i128) {
+pub fn direction(ui: &mut Ui, units: i128) {
     let (rect, _) = ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover());
     if units == 0 {
         return;
@@ -421,8 +662,10 @@ fn difference(ui: &mut Ui, snapshot: &Snapshot, ledger: &Ledger, currency: Curre
     });
 }
 
-/// The bot's day on top, even before its first order; the earlier ones under it.
-fn days(ui: &mut Ui, snapshot: &Snapshot, amounts: &Amounts, currency: Currency) {
+/// The bot's day on top, even before its first order; the earlier ones under it. A wallet
+/// started during the day counts it from then.
+fn days(ui: &mut Ui, snapshot: &Snapshot, book: &Book, currency: Currency) {
+    let amounts = &book.amounts;
     let today = snapshot.run.as_ref().map(|r| r.day_start_ms);
     ui.label(muted("Dia do robô"));
     match today {
@@ -433,7 +676,8 @@ fn days(ui: &mut Ui, snapshot: &Snapshot, amounts: &Amounts, currency: Currency)
                 let text = money::named(total, currency);
                 ui.label(RichText::new(text).color(TEXT).size(20.0));
             });
-            ui.label(muted(format!("desde {}", health::when(start))));
+            let from = start.max(book.stored.wallet.since_ms);
+            ui.label(muted(format!("desde {}", health::when(from))));
         }
         None => {
             ui.label(muted("Sem status"));
@@ -489,7 +733,8 @@ fn candle_key(step_ms: i64) -> String {
     )
 }
 
-fn curve_card(ui: &mut Ui, amounts: &Amounts, currency: Currency) {
+fn curve_card(ui: &mut Ui, book: &Book, currency: Currency, view: &mut View, rebuilding: bool) {
+    let amounts = &book.amounts;
     ui.horizontal(|ui| {
         let title = format!("Resultado acumulado ({})", currency.name());
         ui.label(RichText::new(title).color(TEXT).strong());
@@ -499,14 +744,16 @@ fn curve_card(ui: &mut Ui, amounts: &Amounts, currency: Currency) {
     });
     let candles = amounts.curve(currency);
     if candles.is_empty() {
-        ui.label(muted(
-            "Nenhuma ordem liquidada ainda. As velas aparecem com a primeira.",
-        ));
+        if !reset_note(ui, book, view, rebuilding) {
+            ui.label(muted(
+                "Nenhuma ordem liquidada ainda. As velas aparecem com a primeira.",
+            ));
+        }
         return;
     }
     let decimals = if currency == Currency::Usdt { 2 } else { 3 };
     let y = move |mark: GridMark| decimal(mark.value, places(mark.step_size).max(decimals));
-    plot(("curve", currency.name()), PLOT_HEIGHT + 18.0, y)
+    plot(("curve", currency.name()), CURVE_HEIGHT, y)
         .label_formatter(move |hover| {
             let candle = candles::at(candles, hovered(hover).x as i64)?;
             Some(candle_words(candle, |units| {
@@ -528,32 +775,10 @@ fn curve_card(ui: &mut Ui, amounts: &Amounts, currency: Currency) {
         });
 }
 
-/// Returns whether the user closed the chart.
-fn price_card(
-    ui: &mut Ui,
-    trade: &Trade,
-    (result, rate): (Money, Option<f64>),
-    currency: Currency,
-    chart: Option<&Chart>,
-) -> bool {
-    let mut closed = false;
-    let data = chart.map(|c| &c.data);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(short(&trade.pair)).color(TEXT).strong());
-        copy_button(ui, &trade.pair);
-        direction(ui, result.units(currency));
-        value(ui, money::named(result, currency));
-        if let Some(rate) = rate.filter(|_| currency == Currency::Usdt) {
-            ui.label(muted(format!("1 BNB = {} USDT na saída", decimal(rate, 2))));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            closed = ui.button("Voltar ao resultado").clicked();
-        });
-    });
-    let mut about = format!(
-        "Preço sobre a compra · saída: {}",
-        exit_reason(&trade.exit, &trade.outcome)
-    );
+/// The price of a trade's pair around it, or what is known while it is read.
+pub fn price_chart(ui: &mut Ui, trade: &Trade, chart: Option<&Chart>) {
+    let data = chart.filter(|c| c.key == key(trade)).map(|c| &c.data);
+    let mut about = "Preço sobre a compra".to_owned();
     if let Some(Ok(data)) = data {
         about = format!("{about} · {}", candle_key(data.step_ms));
     }
@@ -568,14 +793,13 @@ fn price_card(
             }
             Some(Err(e)) => {
                 ui.label(muted(
-                    "Preço deste trade indisponível. Clique no trade de novo para tentar outra vez.",
+                    "Preço deste trade indisponível. Feche e abra de novo para tentar outra vez.",
                 ))
                 .on_hover_text(e);
             }
             Some(Ok(data)) => price(ui, trade, data),
         }
     });
-    closed
 }
 
 fn price(ui: &mut Ui, trade: &Trade, data: &ChartData) {
@@ -730,24 +954,25 @@ fn hovered(hover: &HoverPosition<'_>) -> PlotPoint {
     }
 }
 
-fn clock(ms: f64, format: &str) -> String {
+pub fn clock(ms: f64, format: &str) -> String {
     DateTime::from_timestamp_millis(ms as i64)
         .map(|d| d.with_timezone(&Local).format(format).to_string())
         .unwrap_or_default()
 }
 
-fn decimal(value: f64, places: usize) -> String {
+pub fn decimal(value: f64, places: usize) -> String {
     format!("{value:.places$}").replace('.', ",")
 }
 
 fn lists(
     ui: &mut Ui,
-    ledger: &Ledger,
-    amounts: &Amounts,
+    book: &Book,
     currency: Currency,
     view: &mut View,
     now_ms: i64,
+    rebuilding: bool,
 ) {
+    let ledger = &book.ledger;
     ui.horizontal(|ui| {
         let open = ledger.book.positions().count();
         for (tab, name) in [
@@ -763,18 +988,24 @@ fn lists(
         ] {
             ui.selectable_value(&mut view.tab, tab, name);
         }
-        if view.tab == Tab::Trades && !ledger.trades.is_empty() {
-            ui.label(muted("Clique num trade para ver o preço. Esc fecha."));
+        let mut hint = "Clique numa linha para ver os detalhes.".to_owned();
+        if view.tab == Tab::Trades {
+            hint = format!("Valores em {}. {hint}", currency.name());
         }
+        ui.label(muted(hint));
     });
-    // A closed trade's chart never sits above another list.
-    if view.tab != Tab::Trades {
-        view.selected = None;
+    let empty = match view.tab {
+        Tab::Decisions => ledger.decisions.is_empty(),
+        Tab::Trades => ledger.trades.is_empty(),
+        Tab::Open => ledger.book.positions().next().is_none(),
+    };
+    if empty && reset_note(ui, book, view, rebuilding) {
+        return;
     }
     match view.tab {
-        Tab::Decisions => decisions(ui, ledger, amounts, currency),
-        Tab::Trades => trades(ui, ledger, amounts, currency, view),
-        Tab::Open => positions(ui, ledger, amounts, currency, now_ms),
+        Tab::Decisions => decisions(ui, ledger, &book.amounts, currency, view),
+        Tab::Trades => trades(ui, ledger, &book.amounts, currency, view),
+        Tab::Open => positions(ui, book, currency, view, now_ms),
     }
 }
 
@@ -841,7 +1072,7 @@ fn value(ui: &mut Ui, text: impl Into<String>) {
 
 /// Copies an address and nothing else: the row shows only its ends, and the log's text is
 /// whatever the file holds.
-fn copy_button(ui: &mut Ui, address: &str) {
+pub fn copy_button(ui: &mut Ui, address: &str) {
     let digits = address.strip_prefix("0x");
     if !digits.is_some_and(|d| d.len() == 40 && d.bytes().all(|b| b.is_ascii_hexdigit())) {
         ui.label(muted("não copiável"))
@@ -857,15 +1088,19 @@ fn copy_button(ui: &mut Ui, address: &str) {
     }
 }
 
+fn pair_text(ui: &mut Ui, pair: &str) {
+    // Fixed pitch keeps what follows in one column.
+    ui.label(
+        RichText::new(short(pair))
+            .color(TEXT)
+            .monospace()
+            .size(12.0),
+    );
+}
+
 fn pair_cell(ui: &mut Ui, rect: Rect, pair: &str) {
     cell(ui, rect, false, |ui| {
-        // Fixed pitch keeps the copy buttons in one column.
-        ui.label(
-            RichText::new(short(pair))
-                .color(TEXT)
-                .monospace()
-                .size(12.0),
-        );
+        pair_text(ui, pair);
         copy_button(ui, pair);
     });
 }
@@ -890,7 +1125,7 @@ fn table(
     for (rect, column) in columns(heads, header).into_iter().zip(heads) {
         cell(ui, rect, column.number, |ui| {
             let label = ui.label(muted(&column.name));
-            if column.name == CONFIDENCE {
+            if column.name.starts_with("Confiança") {
                 label.on_hover_text("Nota do modelo; não é a chance de lucro");
             }
         });
@@ -908,6 +1143,67 @@ fn table(
 
 const CONFIDENCE: &str = "Confiança do modelo";
 
+/// A whole row that opens details; Enter and Space on a focused one count as a click.
+/// `name` is what a screen reader hears.
+fn open_row(ui: &mut Ui, selected: bool, name: impl Fn() -> String) -> (Rect, bool) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name()));
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, 4.0, EDGE);
+    }
+    if response.has_focus() {
+        let ring = Stroke::new(2.0, TEXT);
+        ui.painter()
+            .rect_stroke(rect, 4.0, ring, StrokeKind::Inside);
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    // egui drops the focus of a row under a window; the one that opened it
+    // takes it back once the window is gone.
+    let opener = egui::Id::unique("opener");
+    if ui.data(|d| d.get_temp(opener)) == Some(response.id)
+        && ui.memory(|m| m.top_modal_layer().is_none())
+    {
+        response.request_focus();
+        ui.data_mut(|d| d.remove::<egui::Id>(opener));
+    }
+    // shortcut: the row is known by its place, so a new row above moves the focus one down.
+    if response.clicked() {
+        ui.data_mut(|d| d.insert_temp(opener, response.id));
+    }
+    (rect, response.clicked())
+}
+
+/// A purchase the wallet could not have paid for.
+fn unpaid_mark(ui: &mut Ui) {
+    let (rect, response) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 7.5, AMBER);
+    let font = egui::FontId::proportional(12.0);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, "!", font, PANEL);
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "sem saldo"));
+    response.on_hover_text("A carteira não tinha saldo para esta compra.");
+}
+
+/// "55 s", "1 min 55 s", "2 h 5 min".
+pub fn held(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min {} s", s / 60, s % 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The model's score as the screen writes it; rule strategies give none.
+pub fn certainty(chance: Option<f64>) -> String {
+    chance.map_or_else(|| "–".into(), |c| format!("{}%", decimal(c * 100.0, 0)))
+}
+
 /// A purchase a normal rule skipped: nothing is wrong.
 fn skipped_icon(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
@@ -917,14 +1213,29 @@ fn skipped_icon(ui: &mut Ui) {
     ui.painter().line_segment(ends, Stroke::new(1.8, PANEL));
 }
 
-fn decisions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency) {
+/// The word of a decision, its mark (`None` for a routine skip) and why.
+pub fn verdict_words(verdict: &Verdict) -> (Option<State>, &'static str, &str) {
+    match verdict {
+        Verdict::Bought => (Some(State::Ok), "comprou", ""),
+        Verdict::Waiting => (Some(State::Unknown), "enviada", ""),
+        Verdict::Refused(rule) => (None, "recusou", refusal(rule)),
+        // An order its own limits skipped is routine; anything else failed.
+        Verdict::Failed(outcome) => {
+            let routine = matches!(outcome.as_str(), "failed_slippage" | "expired");
+            let state = (!routine).then_some(State::Problem);
+            (state, "não comprou", failure(outcome))
+        }
+    }
+}
+
+fn decisions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency, view: &mut View) {
     let heads = [
         text_column("Hora", 120.0),
         text_column("Par", 160.0),
         text_column("Decisão", 120.0),
         text_column("Motivo", 0.0),
         number_column(CONFIDENCE, 150.0),
-        number_column(format!("Ganho estimado ({})", currency.name()), 170.0),
+        number_column(format!("Estimado ({})", currency.name()), 170.0),
     ];
     table(
         ui,
@@ -936,7 +1247,17 @@ fn decisions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency
             let Some(d) = ledger.decisions.get(i) else {
                 return;
             };
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            let opened = view.opened == Some(Opened::Decision(d.key()));
+            let (rect, clicked) = open_row(ui, opened, || {
+                format!(
+                    "Ver detalhes da decisão sobre {} em {}",
+                    short(&d.pair),
+                    clock(d.at_ms as f64, "%d/%m %H:%M:%S")
+                )
+            });
+            if clicked {
+                view.opened = Some(Opened::Decision(d.key()));
+            }
             let [at, pair, verdict, why, chance, expected] = columns(&heads, rect)[..] else {
                 return;
             };
@@ -944,17 +1265,7 @@ fn decisions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency
                 value(ui, clock(d.at_ms as f64, "%d/%m %H:%M:%S"))
             });
             pair_cell(ui, pair, &d.pair);
-            let (state, word, reason) = match &d.verdict {
-                Verdict::Bought => (Some(State::Ok), "comprou", ""),
-                Verdict::Waiting => (Some(State::Unknown), "enviada", ""),
-                Verdict::Refused(rule) => (None, "recusou", refusal(rule)),
-                // An order its own limits skipped is routine; anything else failed.
-                Verdict::Failed(outcome) => {
-                    let routine = matches!(outcome.as_str(), "failed_slippage" | "expired");
-                    let state = (!routine).then_some(State::Problem);
-                    (state, "não comprou", failure(outcome))
-                }
-            };
+            let (state, word, reason) = verdict_words(&d.verdict);
             cell(ui, verdict, false, |ui| {
                 match state {
                     Some(state) => state_icon(ui, state),
@@ -963,13 +1274,7 @@ fn decisions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency
                 value(ui, word);
             });
             cell(ui, why, false, |ui| value(ui, reason));
-            cell(ui, chance, true, |ui| {
-                value(
-                    ui,
-                    d.chance
-                        .map_or_else(|| "–".into(), |c| format!("{}%", decimal(c * 100.0, 0))),
-                );
-            });
+            cell(ui, chance, true, |ui| value(ui, certainty(d.chance)));
             cell(ui, expected, true, |ui| {
                 let money = amounts.decisions.get(i).copied().flatten();
                 value(
@@ -982,12 +1287,20 @@ fn decisions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency
 }
 
 fn trades(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency, view: &mut View) {
+    // Narrow enough for every number at 1280 points; the unit is said above the list.
+    // shortcut: a narrower window clips the last columns; drop or wrap columns if it is used.
     let heads = [
-        text_column("Par", 160.0),
-        text_column("Entrada", 120.0),
-        text_column("Saída", 120.0),
-        text_column("Motivo da saída", 0.0),
-        number_column(format!("Resultado ({})", currency.name()), 170.0),
+        text_column("Par", 118.0),
+        text_column("Entrada", 92.0),
+        text_column("Duração", 88.0),
+        number_column("Gasto", 76.0),
+        number_column("Recebido", 84.0),
+        number_column("Taxas", 70.0),
+        number_column("Simulado", 96.0),
+        number_column("%", 76.0),
+        number_column("Estimado", 82.0),
+        number_column("Real na rede", 128.0),
+        number_column("Confiança", 84.0),
     ];
     let empty = if ledger.book.positions().next().is_some() {
         "Nenhum trade fechado ainda. O primeiro aparece quando o robô vender uma posição aberta."
@@ -995,65 +1308,104 @@ fn trades(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency, v
         "Nenhum trade fechado ainda. O primeiro aparece depois da primeira compra e venda."
     };
     table(ui, "trades", &heads, ledger.trades.len(), empty, |ui, i| {
-        let Some(t) = ledger.trades.get(i) else {
+        let (Some(t), Some(row)) = (ledger.trades.get(i), amounts.trades.get(i)) else {
             return;
         };
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-        response.widget_info(|| {
-            let name = format!(
-                "Ver o preço do trade {} que saiu em {}",
+        let opened = view.opened == Some(Opened::Trade(key(t)));
+        let (rect, clicked) = open_row(ui, opened, || {
+            format!(
+                "Ver detalhes do trade {} que saiu em {}",
                 short(&t.pair),
                 clock(t.sell.at_ms as f64, "%d/%m %H:%M:%S")
-            );
-            WidgetInfo::labeled(Role::Button, true, name)
+            )
         });
-        if view.selected.as_ref() == Some(&key(t)) {
-            ui.painter()
-                .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
-        } else if response.hovered() {
-            ui.painter().rect_filled(rect, 4.0, EDGE);
+        if clicked {
+            view.open_trade(t);
         }
-        if response.has_focus() {
-            let ring = Stroke::new(2.0, TEXT);
-            ui.painter()
-                .rect_stroke(rect, 4.0, ring, StrokeKind::Inside);
-        }
-        if response.gained_focus() {
-            response.scroll_to_me(None);
-        }
-        // Enter and Space on a focused row count as a click.
-        if response.clicked() {
-            view.select(t);
-        }
-        let [pair, entry, exit, why, result] = columns(&heads, rect)[..] else {
+        let [
+            pair,
+            entry,
+            duration,
+            spent,
+            received,
+            fees,
+            result,
+            share,
+            estimated,
+            real,
+            chance,
+        ] = columns(&heads, rect)[..]
+        else {
             return;
         };
-        pair_cell(ui, pair, &t.pair);
+        cell(ui, pair, false, |ui| {
+            pair_text(ui, &t.pair);
+            if row.unaffordable {
+                unpaid_mark(ui);
+            }
+        });
         cell(ui, entry, false, |ui| {
-            value(ui, clock(t.buy.at_ms as f64, "%d/%m %H:%M:%S"))
+            value(ui, clock(t.buy.at_ms as f64, "%d/%m %H:%M"));
         });
-        cell(ui, exit, false, |ui| {
-            value(ui, clock(t.sell.at_ms as f64, "%d/%m %H:%M:%S"))
+        cell(ui, duration, false, |ui| {
+            value(ui, held(t.sell.at_ms.saturating_sub(t.buy.at_ms)));
         });
-        cell(ui, why, false, |ui| {
-            value(ui, exit_reason(&t.exit, &t.outcome))
-        });
+        for (rect, money) in [
+            (spent, row.spent),
+            (received, row.received),
+            (fees, row.fees),
+        ] {
+            cell(ui, rect, true, |ui| {
+                value(ui, money::plain(money, currency))
+            });
+        }
         cell(ui, result, true, |ui| {
-            let money = amounts.trades.get(i).copied().unwrap_or_default().0;
-            value(ui, money::number(money, currency));
-            direction(ui, money.units(currency));
+            value(ui, money::number(row.result, currency));
+            direction(ui, row.result.units(currency));
+        });
+        cell(ui, share, true, |ui| {
+            let spent = i128::try_from(t.position.spent()).unwrap_or(i128::MAX);
+            value(ui, percent(t.result_wei, spent));
+        });
+        cell(ui, estimated, true, |ui| {
+            let text = row
+                .estimated
+                .map_or_else(|| "não medido".into(), |m| money::number(m, currency));
+            value(ui, text);
+        });
+        cell(ui, real, true, |ui| real_value(ui, row.real, currency));
+        cell(ui, chance, true, |ui| {
+            value(ui, certainty(t.position.chance))
         });
     });
 }
 
-fn positions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency, now_ms: i64) {
+/// The real network's answer in one cell.
+fn real_value(ui: &mut Ui, real: RealMoney, currency: Currency) {
+    match real {
+        RealMoney::NotMeasured => value(ui, "ainda não medido"),
+        RealMoney::NotSold => value(ui, "não venderia"),
+        RealMoney::Measured(money) => value(ui, money::number(money, currency)),
+        RealMoney::NotBought(money) => {
+            let text = RichText::new(money::number(money, currency)).color(TEXT);
+            ui.label(text.size(13.0))
+                .on_hover_text("Na rede a compra não teria executado: só a taxa seria paga.");
+        }
+    }
+}
+
+fn positions(ui: &mut Ui, book: &Book, currency: Currency, view: &mut View, now_ms: i64) {
+    let (ledger, amounts) = (&book.ledger, &book.amounts);
     let open: Vec<_> = ledger.book.positions().collect();
+    let unit = currency.name();
     let heads = [
         text_column("Par", 160.0),
         text_column("Entrada", 120.0),
-        text_column("Aberta há", 120.0),
-        number_column(format!("Investido na entrada ({})", currency.name()), 230.0),
+        text_column("Aberta há", 110.0),
+        number_column(format!("Gasto ({unit})"), 140.0),
+        number_column(format!("Taxas ({unit})"), 130.0),
+        number_column("Confiança", 100.0),
+        number_column(format!("Estimado ({unit})"), 150.0),
         text_column("", 0.0),
     ];
     table(
@@ -1066,23 +1418,57 @@ fn positions(ui: &mut Ui, ledger: &Ledger, amounts: &Amounts, currency: Currency
             let Some(p) = open.get(i) else {
                 return;
             };
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-            let [pair, entry, age, spent, _] = columns(&heads, rect)[..] else {
+            let held_position = ledger.open(&p.pair);
+            let at = held_position.map_or(p.opened_cursor.available_at_ms, |o| o.entry.at_ms);
+            let opened = Opened::Position(p.pair.clone(), at);
+            let (rect, clicked) = open_row(ui, view.opened.as_ref() == Some(&opened), || {
+                format!("Ver detalhes da posição {}", short(&p.pair))
+            });
+            if clicked {
+                view.opened = Some(opened);
+            }
+            let [pair, entry, age, spent, fees, chance, expected, _] = columns(&heads, rect)[..]
+            else {
                 return;
             };
-            let at = ledger
-                .entry(&p.pair)
-                .map_or(p.opened_cursor.available_at_ms, |leg| leg.at_ms);
-            pair_cell(ui, pair, &p.pair);
+            cell(ui, pair, false, |ui| {
+                pair_text(ui, &p.pair);
+                copy_button(ui, &p.pair);
+                let unpaid = held_position.is_some_and(|o| {
+                    o.position.orders.iter().any(|order| {
+                        let key = (p.pair.clone(), order.buy, order.cursor.0, order.cursor.1);
+                        amounts.unaffordable.contains(&key)
+                    })
+                });
+                if unpaid {
+                    unpaid_mark(ui);
+                }
+            });
             cell(ui, entry, false, |ui| {
                 value(ui, clock(at as f64, "%d/%m %H:%M:%S"));
             });
             cell(ui, age, false, |ui| {
-                value(ui, health::duration(now_ms.saturating_sub(at)))
+                value(ui, held(now_ms.saturating_sub(at)));
             });
-            cell(ui, spent, true, |ui| {
-                let money = amounts.open.get(&p.pair).copied().unwrap_or_default();
-                value(ui, money::number(money, currency).replace('+', ""));
+            for (rect, by_pair) in [(spent, &amounts.open), (fees, &amounts.open_fees)] {
+                let money = by_pair.get(&p.pair).copied().unwrap_or_default();
+                cell(ui, rect, true, |ui| {
+                    value(ui, money::plain(money, currency))
+                });
+            }
+            let made = held_position.map(|o| &o.position);
+            cell(ui, chance, true, |ui| {
+                value(ui, certainty(made.and_then(|m| m.chance)));
+            });
+            cell(ui, expected, true, |ui| {
+                let text = made.and_then(|m| m.expected_bnb).map_or_else(
+                    || "não medido".into(),
+                    |_| {
+                        let money = amounts.estimated_open.get(&p.pair).copied();
+                        money::number(money.unwrap_or_default(), currency)
+                    },
+                );
+                value(ui, text);
             });
         },
     );

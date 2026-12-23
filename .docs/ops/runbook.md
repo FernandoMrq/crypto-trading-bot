@@ -124,6 +124,45 @@ it can do these things, and no others:
   - A log with a line longer than 32 MB, or that is not a regular file, makes the days and trades
     lines "não deu para ler".
 
+### Trades and the fictitious wallet
+
+Every row of the three lists on Robô ao vivo opens its details (click, or Enter on the focused
+row; Esc closes).
+
+- **Per trade**: spent = every buy; received = the sell; network fees = every gas payment on that
+  position; result = received - spent - fees; percent = result / spent. The 0.25% exchange fee
+  and the token tax are already inside the price and are not subtracted again. The gas of a failed
+  order that left no position belongs to no trade, but the wallet still loses it.
+- **Three figures, never mixed**: *Estimado* is the model's expected value before buying,
+  *Simulado* is what the paper run recorded, *Real na rede* comes from `real.jsonl` **in the
+  shown run's own folder**. The main run reads "ainda não medido"; the figures of
+  `cryptobot-real-check` are under **Prova na rede** (below).
+- **Tempo para decidir** needs the `timing` lines of the audit log; a run of an older binary
+  shows "não medido".
+- **Wallet**: `<data-dir>/paper/wallet.jsonl`, one line per change, the last valid one counts:
+  `{"at_ms":N,"initial_wei":"…","since_ms":N}`. Without it: 0.1 BNB from the run's start. The
+  starting value is kept in BNB, so its USDT figure follows the price at the wallet's start and
+  changes after a reset.
+- **Zerar carteira** appends a line with `since_ms` = now: the totals, days, curve and lists of
+  that screen start there, nothing is deleted, and a position opened before it never counts.
+  **Desfazer** appends the previous wallet again. The top bar still shows the whole run's open
+  positions: that is what the bot holds.
+- "!" marks a purchase the wallet could not have paid for; the bot itself does not check it.
+- A list or curve left empty by a reset says so, with **Desfazer** there too.
+
+### Waiting states and the second run
+
+- **Reconstruindo o histórico**: the robot is more than 5 min behind (normal: 96 to 100 s) and
+  getting closer, or its unit started after the last `status.json`. The screen shows how far it
+  got, what is left and the time at the pace seen; nothing is flagged late meanwhile. A silent
+  status, or a replay that gains nothing on the clock for 2 min, is flagged as before.
+- **Coletor reiniciando**: the collector started and no event arrived since. It probes its
+  nodes first (109 s measured); after 5 min, or when systemd is restarting it by itself, the
+  usual late/problem states apply.
+- **Teste principal | Prova na rede**: shown while `<data-dir>/paper-real/status.json` exists.
+  Both are fictitious money. The second has its own `paper-real/wallet.jsonl`; the top bar and
+  Saúde stay about the main robot.
+
 ## Compare with replay
 
 `cryptobot paper-compare --run-dir <run folder>` replays the run's strategy over the same span

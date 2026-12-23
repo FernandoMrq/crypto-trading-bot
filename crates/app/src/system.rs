@@ -10,17 +10,20 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use bot_core::{Cursor, Kline, PairEvent, PairEventKind, Table};
+use bot_core::{Cursor, Kline, PairEvent, PairEventKind, Table, TokenSnapshot};
 use exec::{KillSwitch, PaperStatus, newest_run};
 use store::{PartCache, Tail, newest_available_at, scan_range_at};
 
-use crate::audit::{AuditTail, Ledger};
-use crate::health::{AlertLine, Disk, Service, Snapshot};
+use crate::audit::{AuditTail, Ledger, read_real};
+use crate::health::{AlertLine, Disk, Pace, Service, Snapshot};
 use crate::live_gate::{self, Files};
-use crate::money::{self, PRICE_MAX_AGE_MS, Prices};
+use crate::money::{self, Amounts, PRICE_MAX_AGE_MS, Prices, Start};
+use crate::wallet::{self, Book};
 
 pub const COLLECTOR_UNIT: &str = "cryptobot-collect.service";
 pub const PAPER_UNIT: &str = "cryptobot-paper.service";
+/// Where the second run writes, beside `paper`: its log, status, `real.jsonl` and wallet.
+pub const PROOF_DIR: &str = "paper-real";
 /// The only two programs the window runs, by full path: nothing on `PATH` stands in.
 pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 pub const DF: &str = "/usr/bin/df";
@@ -39,6 +42,10 @@ const PRICE_STEP_MS: i64 = 6 * 60 * 60 * 1000;
 /// and then this much of what arrived is read again, which costs too much to do each time.
 const PRICE_LATE_MS: i64 = 2 * 60 * 1000;
 const PRICE_SWEEP_MS: i64 = 30 * 1000;
+
+/// Where a token's snapshot is looked for around its purchase.
+const SNAPSHOT_BEFORE_MS: i64 = 10 * 60 * 1000;
+const SNAPSHOT_AFTER_MS: i64 = 60 * 1000;
 
 /// Runs a program and returns its stdout, or what it said went wrong, giving up after
 /// `limit`; the one seam tests replace.
@@ -121,6 +128,10 @@ pub struct Reader<S> {
     candles: PartCache,
     history: Option<History>,
     newest_candle_ms: Option<i64>,
+    pace: Pace,
+    proof_audit: AuditTail,
+    proof_pace: Pace,
+    proof_differs_since: Option<i64>,
 }
 
 /// The BNB price over the current run, read once and then only what arrived since.
@@ -147,6 +158,10 @@ impl<S: System> Reader<S> {
             candles: PartCache::default(),
             history: None,
             newest_candle_ms: None,
+            pace: Pace::default(),
+            proof_audit: AuditTail::default(),
+            proof_pace: Pace::default(),
+            proof_differs_since: None,
         }
     }
 
@@ -168,33 +183,88 @@ impl<S: System> Reader<S> {
         let run = run_dir.as_deref().and_then(|d| PaperStatus::read(d).ok());
         let (runs, ledger) = read_runs(&mut self.audits, &paper, run_dir.as_deref());
         let gate = live_gate::requirements(&self.files, &runs, ledger.as_deref(), now_ms);
-        let differs = run
+        let paper_unit = service(services.as_deref(), PAPER_UNIT);
+        let from_ms = ledger
+            .as_deref()
+            .and_then(|l| l.run.as_ref())
+            .map(|r| r.from_ms);
+        let rebuild = run
             .as_ref()
-            .zip(ledger.as_deref())
-            .is_some_and(|(r, l)| r.today_result_wei.parse() != Ok(l.result_since(r.day_start_ms)));
+            .and_then(|r| self.pace.rebuild(r, paper_unit.as_ref(), from_ms, now_ms));
+        let differs = rebuild.is_none() && differs(run.as_ref(), ledger.as_deref());
         self.newest_candle_ms = newest_candle_ms;
-        let amounts = ledger.as_deref().map(|ledger| {
-            let prices = self.prices_for(ledger);
-            Arc::new(money::convert(ledger, prices))
-        });
+        let (amounts, book) = self.figures(ledger.as_deref(), &paper, run_dir.as_deref());
         self.total_differs_since = differs.then(|| self.total_differs_since.unwrap_or(now_ms));
         Snapshot {
             run,
             ledger,
             total_differs_since: self.total_differs_since,
+            rebuild,
             read_ms: now_ms,
             newest_event_ms,
             newest_candle_ms,
             newest_snapshot_ms,
             collector: service(services.as_deref(), COLLECTOR_UNIT),
-            paper: service(services.as_deref(), PAPER_UNIT),
+            paper: paper_unit,
             amounts,
+            book,
             disk: self.disk(),
             buys_paused: KillSwitch::new(&paper).is_set(),
             // `cryptobot stop` and `resume` write beside the runs, the run inside its folder.
             alerts: run_dir.and_then(|run| alerts(&[run, paper])),
             gate,
+            proof: self.proof(now_ms),
         }
+    }
+
+    /// The second run, read as the first one is, under the wallet of its own folder.
+    fn proof(&mut self, now_ms: i64) -> Option<Arc<Snapshot>> {
+        let dir = self.files.data.join(PROOF_DIR);
+        // The status before the log, as for the first run.
+        let run = PaperStatus::read(&dir).ok()?;
+        let ledger = self.proof_audit.read(&dir.join("audit.jsonl")).ok();
+        let from_ms = ledger
+            .as_deref()
+            .and_then(|l| l.run.as_ref())
+            .map(|r| r.from_ms);
+        // Its unit is not read: a silent status says it stopped.
+        let rebuild = self.proof_pace.rebuild(&run, None, from_ms, now_ms);
+        let differs = rebuild.is_none() && differs(Some(&run), ledger.as_deref());
+        self.proof_differs_since = differs.then(|| self.proof_differs_since.unwrap_or(now_ms));
+        let (amounts, book) = self.figures(ledger.as_deref(), &dir, Some(&dir));
+        Some(Arc::new(Snapshot {
+            read_ms: now_ms,
+            run: Some(run),
+            ledger,
+            amounts,
+            book,
+            total_differs_since: self.proof_differs_since,
+            rebuild,
+            buys_paused: KillSwitch::new(&self.files.data.join("paper")).is_set(),
+            ..Snapshot::default()
+        }))
+    }
+
+    /// The run's amounts as the bot holds them, and as the wallet kept in `folder` counts
+    /// them, with the real check of `run_dir`.
+    fn figures(
+        &mut self,
+        ledger: Option<&Ledger>,
+        folder: &Path,
+        run_dir: Option<&Path>,
+    ) -> (Option<Arc<Amounts>>, Option<Arc<Book>>) {
+        let stored = wallet::read(folder);
+        let real = run_dir
+            .and_then(|d| read_real(&d.join("real.jsonl")))
+            .map(Arc::new);
+        ledger
+            .map(|ledger| {
+                let prices = self.prices_for(ledger);
+                let all = money::convert(ledger, prices, Start::default(), None);
+                let book = wallet::book(ledger, stored, prices, real);
+                (Arc::new(all), Arc::new(book))
+            })
+            .unzip()
     }
 
     /// The history `ledger` is priced with, caught up; `None` while it is first read.
@@ -284,6 +354,29 @@ impl<S: System> Reader<S> {
             total: numbers.next()?.parse().ok()?,
         })
     }
+}
+
+/// The log's total of the day is not the one in the status.
+fn differs(run: Option<&PaperStatus>, ledger: Option<&Ledger>) -> bool {
+    run.zip(ledger)
+        .is_some_and(|(r, l)| r.today_result_wei.parse() != Ok(l.result_since(r.day_start_ms)))
+}
+
+/// How many decimals `token` has, from a snapshot taken around its purchase.
+///
+/// shortcut: scans that stretch of snapshots, seconds on a busy day; index them if it grows.
+pub fn token_decimals(root: &Path, cache: &PartCache, token: &str, bought_ms: i64) -> Option<u8> {
+    // Snapshots are taken from the pair's creation, minutes before a buy.
+    let from_ms = bought_ms.saturating_sub(SNAPSHOT_BEFORE_MS);
+    let snapshots = scan_range_at(
+        root,
+        cache,
+        Cursor::end_of(from_ms),
+        Cursor::end_of(bought_ms.saturating_add(SNAPSHOT_AFTER_MS)),
+        |s: &TokenSnapshot| s.token.eq_ignore_ascii_case(token) && s.decimals.is_some(),
+    )
+    .ok()?;
+    snapshots.last()?.decimals
 }
 
 /// The `Sync`s of one pair over a span, oldest first, read without opening a `Store`.
@@ -537,7 +630,7 @@ mod tests {
             from_ms: from,
             ..Default::default()
         });
-        ledger.results = vec![(from + 10 * HOUR, BNB)];
+        ledger.results = vec![crate::audit::tests::settled(from + 10 * HOUR, BNB)];
         let mut reader = Reader::new(Fake, files(dir.path()));
         let converted = |reader: &mut Reader<Fake>, ledger: &Ledger| {
             reader.newest_candle_ms = newest_available_at(
@@ -548,7 +641,7 @@ mod tests {
             )
             .unwrap();
             let prices = reader.prices_for(ledger);
-            money::convert(ledger, prices)
+            money::convert(ledger, prices, Start::default(), None)
         };
 
         // Nothing waits for the history: the first answer says it is being read.

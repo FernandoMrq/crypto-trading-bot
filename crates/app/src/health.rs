@@ -9,6 +9,7 @@ use exec::PaperStatus;
 use crate::audit::Ledger;
 use crate::live_gate::Requirement;
 use crate::money::Amounts;
+use crate::wallet::Book;
 
 const SECOND: i64 = 1_000;
 const MINUTE: i64 = 60 * SECOND;
@@ -31,6 +32,17 @@ const SNAPSHOT_WARN_MS: i64 = 3 * MINUTE;
 /// The paper run waits 90 s on purpose, so its newest row is normally about 95 s old.
 const ROW_OK_MS: i64 = 150 * SECOND;
 const ROW_WARN_MS: i64 = 5 * MINUTE;
+/// The paper run waits 90 s on purpose; with its poll and status write it is 96 to 100 s
+/// behind.
+const NORMAL_BEHIND_MS: i64 = 100 * SECOND;
+/// Farther behind it is replaying: three times the normal, where a row is already called
+/// late, and a replay starts hours behind.
+const REBUILD_MS: i64 = ROW_WARN_MS;
+/// The collector probes its nodes before its first row (109 s on 2026-12-23): within this
+/// of its start it is not late yet.
+const COLLECTOR_START_MS: i64 = 5 * MINUTE;
+/// The pace of a replay is not read from less than this.
+const PACE_SPAN_MS: i64 = 10 * SECOND;
 /// `status.json` is rewritten every few seconds while the run receives events.
 const STATUS_STALE_MS: i64 = 2 * MINUTE;
 /// The data folder is about 64 GB and grows every day.
@@ -97,6 +109,8 @@ pub struct Snapshot {
     pub newest_snapshot_ms: Option<i64>,
     /// The current run's amounts in both currencies.
     pub amounts: Option<Arc<Amounts>>,
+    /// The run as the paper wallet sees it.
+    pub book: Option<Arc<Book>>,
     pub disk: Option<Disk>,
     pub run: Option<PaperStatus>,
     pub buys_paused: bool,
@@ -106,6 +120,11 @@ pub struct Snapshot {
     pub ledger: Option<Arc<Ledger>>,
     /// Since when the log's total of the day has differed from `status.json`.
     pub total_differs_since: Option<i64>,
+    /// The run on screen is replaying the past.
+    pub rebuild: Option<Rebuild>,
+    /// The second run, which checks its orders on the network, while its folder has one:
+    /// only what belongs to a run is filled.
+    pub proof: Option<Arc<Snapshot>>,
     /// Why real money is off.
     pub gate: Vec<Requirement>,
 }
@@ -130,6 +149,102 @@ fn check(
         state,
         reason: reason.into(),
     }
+}
+
+/// The paper run on its way back to the present.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rebuild {
+    /// The moment it reached; `None` while it still reads the store.
+    pub at_ms: Option<i64>,
+    /// History still to go.
+    pub left_ms: i64,
+    /// Time still needed at the pace seen, once there is one.
+    pub eta_ms: Option<i64>,
+    /// 0 to 1 of the replayed period.
+    pub done: f32,
+}
+
+/// Where the pace of a run is measured from: its id, and the first status seen of it.
+#[derive(Debug, Default)]
+pub struct Pace(Option<(String, i64, i64)>);
+
+impl Pace {
+    /// `Some` while `run` is far behind and getting closer. `service` is its unit, when
+    /// the window reads it, and `from_ms` where its history starts.
+    pub fn rebuild(
+        &mut self,
+        run: &PaperStatus,
+        service: Option<&Service>,
+        from_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Option<Rebuild> {
+        let up = service.is_none_or(|s| matches!(s.active_state.as_str(), "active" | "reloading"));
+        // Restarted after the last status: the new run reads the store before its first one.
+        if up
+            && let Some(since) = service.and_then(|s| s.since_ms)
+            && run.updated_ms < since
+            && now_ms - since <= REBUILD_MS
+        {
+            return Some(Rebuild {
+                at_ms: None,
+                left_ms: 0,
+                eta_ms: None,
+                done: 0.0,
+            });
+        }
+        let silent = now_ms.saturating_sub(run.updated_ms);
+        let alive = up && run.state == "running";
+        let event_ms = run
+            .event_ms
+            .filter(|_| alive && (-CLOCK_SLACK_MS..=STATUS_STALE_MS).contains(&silent))?;
+        let behind = now_ms.saturating_sub(event_ms);
+        if behind <= REBUILD_MS {
+            self.0 = None;
+            return None;
+        }
+        let (updated, event) = match &self.0 {
+            Some((id, updated, event)) if *id == run.run_id && *event <= event_ms => {
+                (*updated, *event)
+            }
+            _ => {
+                self.0 = Some((run.run_id.clone(), run.updated_ms, event_ms));
+                (run.updated_ms, event_ms)
+            }
+        };
+        let span = run.updated_ms.saturating_sub(updated);
+        let pace = (span >= PACE_SPAN_MS).then(|| (event_ms - event) as f64 / span as f64);
+        // Not getting closer: a fault, which the usual checks say.
+        if span >= STATUS_STALE_MS && pace.is_some_and(|p| p <= 1.0) {
+            return None;
+        }
+        // The present moves on while it replays, so it gains one second less each second.
+        let left_ms = behind - NORMAL_BEHIND_MS;
+        let eta_ms = pace
+            .filter(|p| *p > 1.0)
+            .map(|p| (left_ms as f64 / (p - 1.0)) as i64);
+        let done = from_ms.map_or(0.0, |from| {
+            let all = now_ms - NORMAL_BEHIND_MS - from;
+            ((event_ms - from) as f64 / all.max(1) as f64).clamp(0.0, 1.0) as f32
+        });
+        Some(Rebuild {
+            at_ms: Some(event_ms),
+            left_ms,
+            eta_ms,
+            done,
+        })
+    }
+}
+
+/// Since when the collector is starting: it was restarted and no event arrived since. A
+/// unit systemd keeps restarting by itself does not count.
+pub fn collector_restart(s: &Snapshot, now_ms: i64) -> Option<i64> {
+    let unit = s.collector.as_ref()?;
+    let since = unit.since_ms?;
+    let waiting = unit.active_state == "active"
+        && unit.restarts == 0
+        && s.newest_event_ms? < since
+        && now_ms - since <= COLLECTOR_START_MS;
+    waiting.then_some(since)
 }
 
 /// The cards, in the order shown: services and run, data, machine and model, alerts.
@@ -161,13 +276,21 @@ pub fn checks(s: &Snapshot, now_ms: i64) -> [Check; 9] {
 
 /// The card of the newest event; the top bar calls data late by the same limits.
 pub fn newest_event(s: &Snapshot, now_ms: i64) -> Check {
-    age(
+    let mut card = age(
         "Evento mais novo na rede",
         s.newest_event_ms,
         now_ms,
         (EVENT_OK_MS, EVENT_WARN_MS),
         "4 a 10 s",
-    )
+    );
+    if let Some(since) = collector_restart(s, now_ms) {
+        card.state = card.state.min(State::Warn);
+        card.reason = format!(
+            "Coletor reiniciando há {}: o primeiro evento novo ainda não chegou.",
+            duration(now_ms - since)
+        );
+    }
+    card
 }
 
 pub fn service(name: &'static str, service: Option<&Service>) -> Check {
@@ -261,6 +384,13 @@ fn age(
 
 /// The run's state in one word, for the card and the top bar.
 pub fn run_state(s: &Snapshot, now_ms: i64) -> (State, &'static str) {
+    if s.rebuild.is_some() {
+        return if s.buys_paused {
+            (State::Warn, "compras pausadas")
+        } else {
+            (State::Ok, "reconstruindo")
+        };
+    }
     let Some(run) = &s.run else {
         return (State::Unknown, "sem dados");
     };
@@ -298,6 +428,13 @@ fn run(s: &Snapshot, now_ms: i64) -> Check {
         "posições abertas",
     );
     let value = format!("{word} · {open}");
+    if let Some(rebuild) = s.rebuild {
+        let reason = rebuild.at_ms.map_or_else(
+            || "Reconstruindo o histórico: lendo o que está gravado.".to_owned(),
+            |at| format!("Reconstruindo o histórico: chegou a {}.", when(at)),
+        );
+        return check(NAME, state, value, reason);
+    }
     if run.state != "running" {
         let reason = format!("A execução terminou em {}.", when(run.updated_ms));
         return check(NAME, state, value, reason);
@@ -490,6 +627,7 @@ pub mod tests {
     pub fn healthy() -> Snapshot {
         Snapshot {
             amounts: None,
+            book: None,
             read_ms: NOW,
             collector: Some(running_service()),
             paper: Some(running_service()),
@@ -519,6 +657,8 @@ pub mod tests {
             alerts: Some(Vec::new()),
             ledger: None,
             total_differs_since: None,
+            rebuild: None,
+            proof: None,
             gate: Vec::new(),
         }
     }
@@ -630,5 +770,102 @@ pub mod tests {
         assert_eq!(duration(5 * MINUTE), "5 min");
         assert_eq!(duration(3 * HOUR), "3 h");
         assert_eq!(duration(3 * DAY), "3 dias");
+    }
+
+    /// The healthy machine's run with another status time and feed time.
+    fn status(updated_ms: i64, event_ms: i64) -> PaperStatus {
+        let mut run = healthy().run.unwrap();
+        run.updated_ms = updated_ms;
+        run.event_ms = Some(event_ms);
+        run
+    }
+
+    #[test]
+    fn a_run_far_behind_is_rebuilding_and_its_pace_says_how_long() {
+        let mut pace = Pace::default();
+        let from = Some(NOW - 40 * HOUR);
+        let normal = status(NOW, NOW - 99 * SECOND);
+        assert_eq!(pace.rebuild(&normal, None, from, NOW), None);
+
+        let behind = status(NOW, NOW - 21 * HOUR);
+        let first = pace.rebuild(&behind, None, from, NOW).unwrap();
+        assert_eq!((first.at_ms, first.eta_ms), (Some(NOW - 21 * HOUR), None));
+
+        // 20 s later it is 2 h further on: 360 times the clock.
+        let later = NOW + 20 * SECOND;
+        let next = status(later, NOW - 19 * HOUR);
+        let next = pace.rebuild(&next, None, from, later).unwrap();
+        let left = 19 * HOUR + 20 * SECOND - 100 * SECOND;
+        assert_eq!((next.left_ms, next.eta_ms), (left, Some(left / 359)));
+        assert!(next.done > 0.52 && next.done < 0.53, "{next:?}");
+    }
+
+    #[test]
+    fn a_run_that_is_not_catching_up_is_not_a_rebuild() {
+        let mut pace = Pace::default();
+        let behind = |at: i64, event: i64| status(at, event);
+        let start = NOW - HOUR;
+        assert!(pace.rebuild(&behind(NOW, start), None, None, NOW).is_some());
+        // Two minutes later it advanced one.
+        let later = NOW + 2 * MINUTE;
+        let slow = behind(later, start + MINUTE);
+        assert_eq!(pace.rebuild(&slow, None, None, later), None);
+        // A silent status and a stopped run are said by the usual checks.
+        let silent = behind(NOW - 3 * MINUTE, start);
+        assert_eq!(Pace::default().rebuild(&silent, None, None, NOW), None);
+        let mut stopped = behind(NOW, start);
+        stopped.state = "stopped".into();
+        assert_eq!(Pace::default().rebuild(&stopped, None, None, NOW), None);
+    }
+
+    #[test]
+    fn a_service_started_after_the_last_status_is_still_reading_the_store() {
+        let mut service = running_service();
+        service.since_ms = Some(NOW - 20 * SECOND);
+        let mut old = status(NOW - 25 * SECOND, NOW - 2 * MINUTE);
+        old.state = "stopped".into();
+        let rebuild = Pace::default().rebuild(&old, Some(&service), None, NOW);
+        assert_eq!(rebuild.map(|r| r.at_ms), Some(None));
+    }
+
+    #[test]
+    fn a_collector_that_just_restarted_is_not_late_until_its_limit() {
+        let mut s = healthy();
+        s.newest_event_ms = Some(NOW - 100 * SECOND);
+        let since = NOW - 80 * SECOND;
+        s.collector.as_mut().unwrap().since_ms = Some(since);
+        assert_eq!(collector_restart(&s, NOW), Some(since));
+        let card = newest_event(&s, NOW);
+        assert_eq!(card.state, State::Warn);
+        assert!(card.reason.contains("reiniciando há 80 s"), "{card:?}");
+
+        // Past the limit it is a problem as before.
+        let late = newest_event(&s, NOW + 5 * MINUTE);
+        assert_eq!(late.state, State::Problem, "{late:?}");
+        // A unit that keeps falling is not "restarting".
+        s.collector.as_mut().unwrap().restarts = 1;
+        assert_eq!(collector_restart(&s, NOW), None);
+        // The first new event ends it.
+        s.collector.as_mut().unwrap().restarts = 0;
+        s.newest_event_ms = Some(NOW - SECOND);
+        assert_eq!(collector_restart(&s, NOW), None);
+    }
+
+    #[test]
+    fn nothing_is_late_while_the_history_is_rebuilt() {
+        let mut s = healthy();
+        s.run.as_mut().unwrap().last_row_ms = Some(NOW - 21 * HOUR);
+        s.rebuild = Some(Rebuild {
+            at_ms: Some(NOW - 21 * HOUR),
+            left_ms: 21 * HOUR,
+            eta_ms: None,
+            done: 0.5,
+        });
+        assert_eq!(run_state(&s, NOW), (State::Ok, "reconstruindo"));
+        let card = run(&s, NOW);
+        assert_eq!(card.state, State::Ok, "{card:?}");
+        assert!(card.reason.starts_with("Reconstruindo o histórico"));
+        s.buys_paused = true;
+        assert_eq!(run_state(&s, NOW), (State::Warn, "compras pausadas"));
     }
 }
