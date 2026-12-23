@@ -14,7 +14,7 @@ use exec::{AlertKind, Alerter, AlertsConfig, KillSwitch};
 use crate::health::{self, Snapshot, State};
 use crate::live_gate::Met;
 use crate::system::{self, COLLECTOR_UNIT, PAPER_UNIT, SERVICE_LIMIT, SYSTEMCTL, System};
-use crate::{CARD, EDGE, MUTED, TEXT, card_frame, color, muted, state_icon};
+use crate::{CARD, EDGE, MUTED, TEXT, card_frame, muted, state_icon};
 
 /// Seconds a new run needs per hour of data it replays: 36 h took 377 s on 2026-12-23.
 const REPLAY_S_PER_HOUR: i64 = 10;
@@ -326,6 +326,9 @@ pub fn screen(ui: &mut Ui, snapshot: Option<&Snapshot>, view: &mut View, now_ms:
                     None => (State::Unknown, "Lendo os dados…"),
                 };
                 status_line(ui, state, text);
+                ui.label(muted(
+                    "Pausar só impede compras novas; as vendas continuam.",
+                ));
                 buy_button(ui, snapshot, view, now_ms);
             });
             if let Some(snapshot) = snapshot {
@@ -444,9 +447,12 @@ fn real_money(ui: &mut Ui, snapshot: &Snapshot) {
                 state_icon(ui, state);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let title = format!("{}: {}", requirement.name, requirement.met.word());
-                    ui.label(RichText::new(title).color(color(state)).size(13.0));
-                    ui.add(egui::Label::new(muted(&requirement.value)).wrap());
+                    // Only the icon is colored; the words say the same.
+                    let title = RichText::new(&requirement.title).color(TEXT).size(13.0);
+                    ui.label(title).on_hover_text(&requirement.value);
+                    if let Some(note) = &requirement.note {
+                        ui.add(egui::Label::new(muted(note)).wrap());
+                    }
                 });
             });
         }

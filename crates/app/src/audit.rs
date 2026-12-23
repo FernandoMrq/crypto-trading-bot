@@ -33,6 +33,11 @@ pub struct Decision {
     pub verdict: Verdict,
 }
 
+/// The start of the UTC day of `at_ms`.
+pub fn day_of(at_ms: i64) -> i64 {
+    at_ms.saturating_sub(at_ms.rem_euclid(DAY_MS))
+}
+
 /// One side of a trade.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Leg {
@@ -109,7 +114,7 @@ impl Ledger {
     pub fn by_day(&self) -> BTreeMap<i64, i128> {
         let mut days = BTreeMap::new();
         for (at, wei) in &self.results {
-            let day = at.saturating_sub(at.rem_euclid(DAY_MS));
+            let day = day_of(*at);
             let total: &mut i128 = days.entry(day).or_insert(0);
             *total = total.saturating_add(*wei);
         }

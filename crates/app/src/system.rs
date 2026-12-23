@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use bot_core::{Cursor, PairEvent, PairEventKind, Table};
+use bot_core::{Cursor, Kline, PairEvent, PairEventKind, Table};
 use exec::{KillSwitch, PaperStatus, newest_run};
 use store::{PartCache, Tail, newest_available_at, scan_range_at};
 
 use crate::audit::{AuditTail, Ledger};
 use crate::health::{AlertLine, Disk, Service, Snapshot};
 use crate::live_gate::{self, Files};
+use crate::money::{self, PRICE_MAX_AGE_MS, Prices};
 
 pub const COLLECTOR_UNIT: &str = "cryptobot-collect.service";
 pub const PAPER_UNIT: &str = "cryptobot-paper.service";
@@ -31,6 +32,13 @@ pub const SERVICE_LIMIT: Duration = Duration::from_secs(500);
 /// Only the end of an alert file is read, however long it grew.
 const ALERT_TAIL_BYTES: u64 = 16 * 1024;
 const ALERTS_SHOWN: usize = 3;
+/// How much of the price history one step reads: a first reading of days is taken in
+/// steps, so it never holds the screen.
+const PRICE_STEP_MS: i64 = 6 * 60 * 60 * 1000;
+/// The collector may store a row after newer ones; the paper feed waits 90 s for it. Now
+/// and then this much of what arrived is read again, which costs too much to do each time.
+const PRICE_LATE_MS: i64 = 2 * 60 * 1000;
+const PRICE_SWEEP_MS: i64 = 30 * 1000;
 
 /// Runs a program and returns its stdout, or what it said went wrong, giving up after
 /// `limit`; the one seam tests replace.
@@ -110,6 +118,22 @@ pub struct Reader<S> {
     /// One per run folder: the current one is on screen, all of them count for the gate.
     audits: BTreeMap<PathBuf, AuditTail>,
     total_differs_since: Option<i64>,
+    candles: PartCache,
+    history: Option<History>,
+    newest_candle_ms: Option<i64>,
+}
+
+/// The BNB price over the current run, read once and then only what arrived since.
+struct History {
+    /// Oldest instant asked for.
+    from_ms: i64,
+    /// Candles that arrived up to here were read.
+    read_ms: i64,
+    /// When late ones were last looked for, on the same clock.
+    swept_ms: i64,
+    /// The first reading reached the present.
+    complete: bool,
+    prices: Prices,
 }
 
 impl<S: System> Reader<S> {
@@ -120,6 +144,9 @@ impl<S: System> Reader<S> {
             tails: Default::default(),
             audits: BTreeMap::new(),
             total_differs_since: None,
+            candles: PartCache::default(),
+            history: None,
+            newest_candle_ms: None,
         }
     }
 
@@ -134,6 +161,9 @@ impl<S: System> Reader<S> {
                 .ok()
                 .flatten()
         };
+        let newest_event_ms = newest(Table::PairEvents, events);
+        let newest_candle_ms = newest(Table::Klines, candles);
+        let newest_snapshot_ms = newest(Table::TokenSnapshots, snapshots);
         // The status before the log: the bot writes the log first, so the log is never behind.
         let run = run_dir.as_deref().and_then(|d| PaperStatus::read(d).ok());
         let (runs, ledger) = read_runs(&mut self.audits, &paper, run_dir.as_deref());
@@ -142,23 +172,102 @@ impl<S: System> Reader<S> {
             .as_ref()
             .zip(ledger.as_deref())
             .is_some_and(|(r, l)| r.today_result_wei.parse() != Ok(l.result_since(r.day_start_ms)));
+        self.newest_candle_ms = newest_candle_ms;
+        let amounts = ledger.as_deref().map(|ledger| {
+            let prices = self.prices_for(ledger);
+            Arc::new(money::convert(ledger, prices))
+        });
         self.total_differs_since = differs.then(|| self.total_differs_since.unwrap_or(now_ms));
         Snapshot {
             run,
             ledger,
             total_differs_since: self.total_differs_since,
             read_ms: now_ms,
-            newest_event_ms: newest(Table::PairEvents, events),
-            newest_candle_ms: newest(Table::Klines, candles),
-            newest_snapshot_ms: newest(Table::TokenSnapshots, snapshots),
+            newest_event_ms,
+            newest_candle_ms,
+            newest_snapshot_ms,
             collector: service(services.as_deref(), COLLECTOR_UNIT),
             paper: service(services.as_deref(), PAPER_UNIT),
+            amounts,
             disk: self.disk(),
             buys_paused: KillSwitch::new(&paper).is_set(),
             // `cryptobot stop` and `resume` write beside the runs, the run inside its folder.
             alerts: run_dir.and_then(|run| alerts(&[run, paper])),
             gate,
         }
+    }
+
+    /// The history `ledger` is priced with, caught up; `None` while it is first read.
+    fn prices_for(&mut self, ledger: &Ledger) -> Option<&Prices> {
+        let started = ledger.run.as_ref()?.from_ms;
+        let from_ms = started.saturating_sub(PRICE_MAX_AGE_MS);
+        if self.history.as_ref().is_none_or(|h| from_ms < h.from_ms) {
+            self.history = Some(History {
+                from_ms,
+                read_ms: from_ms,
+                swept_ms: from_ms,
+                complete: false,
+                prices: Prices::new(),
+            });
+        }
+        // What arrived since the last reading is little: read it before converting.
+        if self.history.as_ref().is_some_and(|h| h.complete) {
+            while self.read_prices() {}
+        }
+        self.history
+            .as_ref()
+            .filter(|h| h.complete)
+            .map(|h| &h.prices)
+    }
+
+    /// One step of the price history; `true` while the next one should follow at once. The
+    /// first reading is done this way, between snapshots, so none waits for it.
+    pub fn read_prices(&mut self) -> bool {
+        let Some(history) = &mut self.history else {
+            return false;
+        };
+        let newest = self.newest_candle_ms.unwrap_or(history.read_ms);
+        let first = !history.complete;
+        if newest <= history.read_ms {
+            history.complete = true;
+            return first;
+        }
+        let to = newest.min(history.read_ms.saturating_add(PRICE_STEP_MS));
+        let sweep = history.complete && to.saturating_sub(history.swept_ms) >= PRICE_SWEEP_MS;
+        let after = if sweep {
+            history.read_ms.saturating_sub(PRICE_LATE_MS)
+        } else {
+            history.read_ms
+        };
+        // A failed reading is tried again with the next snapshot.
+        let Ok(candles) = scan_range_at(
+            &self.files.data,
+            &self.candles,
+            Cursor::end_of(after),
+            Cursor::end_of(to),
+            // There are 1 s candles too, sixty times as many.
+            |k: &Kline| k.symbol == "BNBUSDT" && k.interval == "1m",
+        ) else {
+            return false;
+        };
+        for candle in candles {
+            // Keyed by its own time: an old candle can arrive late.
+            if let Ok(price) = candle.close.parse::<f64>()
+                && price.is_finite()
+                && price > 0.0
+            {
+                history.prices.insert(candle.close_time_ms, price);
+            }
+        }
+        if sweep {
+            history.swept_ms = to;
+        }
+        history.read_ms = to;
+        if to < newest {
+            return true;
+        }
+        history.complete = true;
+        first
     }
 
     fn disk(&self) -> Option<Disk> {
@@ -393,6 +502,77 @@ mod tests {
             assert_eq!(line.met, live_gate::Met::Unreadable);
             assert!(line.value.contains("não pôde ser lido"), "{line:?}");
         }
+    }
+
+    #[test]
+    fn the_price_history_is_read_once_and_takes_an_old_candle_that_arrives_late() {
+        const HOUR: i64 = 60 * 60 * 1000;
+        const BNB: i128 = 1_000_000_000_000_000_000;
+        let from = 1_800_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let candle = |closed: i64, arrived: i64, interval: &str, close: &str| Kline {
+            symbol: "BNBUSDT".into(),
+            interval: interval.into(),
+            open_time_ms: closed - 59_999,
+            close_time_ms: closed,
+            open: close.into(),
+            high: close.into(),
+            low: close.into(),
+            close: close.into(),
+            volume: "1".into(),
+            quote_volume: "1".into(),
+            trades: 1,
+            source: bot_core::KlineSource::Rest,
+            event_time_ms: closed,
+            available_at_ms: arrived,
+            seq: 0,
+        };
+        let store = store::Store::open(dir.path()).unwrap();
+        let first = candle(from, from, "1m", "500");
+        let seconds = candle(from + 1, from + 1, "1s", "1");
+        let last = candle(from + 20 * HOUR, from + 20 * HOUR, "1m", "600");
+        store.append(&[first, seconds, last]).unwrap();
+        let mut ledger = Ledger::default();
+        ledger.run = Some(crate::audit::RunStart {
+            from_ms: from,
+            ..Default::default()
+        });
+        ledger.results = vec![(from + 10 * HOUR, BNB)];
+        let mut reader = Reader::new(Fake, files(dir.path()));
+        let converted = |reader: &mut Reader<Fake>, ledger: &Ledger| {
+            reader.newest_candle_ms = newest_available_at(
+                dir.path(),
+                Table::Klines,
+                from + 40 * HOUR,
+                &mut Tail::default(),
+            )
+            .unwrap();
+            let prices = reader.prices_for(ledger);
+            money::convert(ledger, prices)
+        };
+
+        // Nothing waits for the history: the first answer says it is being read.
+        assert_eq!(converted(&mut reader, &ledger).rates, money::Rates::Loading);
+        let mut steps = 1;
+        while reader.read_prices() {
+            steps += 1;
+        }
+        assert!(steps > 3, "{steps}");
+        let before = converted(&mut reader, &ledger);
+        assert_eq!(before.rates, money::Rates::Ready);
+        // The candle of 500, not the 1 s one and not the later one.
+        assert_eq!(before.net.micro_usdt, 500_000_000);
+
+        // Written a minute behind the newest row already read: the collector does that.
+        let slow = candle(from + 8 * HOUR, from + 20 * HOUR - 60_000, "1m", "520");
+        let next = candle(from + 20 * HOUR + 1, from + 20 * HOUR + 1, "1s", "1");
+        store.append(&[slow, next]).unwrap();
+        assert_eq!(converted(&mut reader, &ledger).net.micro_usdt, 520_000_000);
+
+        // A candle of nine hours in, written long after.
+        let late = candle(from + 9 * HOUR, from + 30 * HOUR, "1m", "550");
+        store.append(&[late]).unwrap();
+        assert_eq!(converted(&mut reader, &ledger).net.micro_usdt, 550_000_000);
     }
 
     #[test]

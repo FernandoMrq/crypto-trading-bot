@@ -8,6 +8,7 @@ use exec::PaperStatus;
 
 use crate::audit::Ledger;
 use crate::live_gate::Requirement;
+use crate::money::Amounts;
 
 const SECOND: i64 = 1_000;
 const MINUTE: i64 = 60 * SECOND;
@@ -94,6 +95,8 @@ pub struct Snapshot {
     pub newest_event_ms: Option<i64>,
     pub newest_candle_ms: Option<i64>,
     pub newest_snapshot_ms: Option<i64>,
+    /// The current run's amounts in both currencies.
+    pub amounts: Option<Arc<Amounts>>,
     pub disk: Option<Disk>,
     pub run: Option<PaperStatus>,
     pub buys_paused: bool,
@@ -135,13 +138,7 @@ pub fn checks(s: &Snapshot, now_ms: i64) -> [Check; 9] {
         service("Coletor de dados", s.collector.as_ref()),
         service("Serviço do robô", s.paper.as_ref()),
         run(s, now_ms),
-        age(
-            "Evento mais novo na rede",
-            s.newest_event_ms,
-            now_ms,
-            (EVENT_OK_MS, EVENT_WARN_MS),
-            "4 a 10 s",
-        ),
+        newest_event(s, now_ms),
         age(
             "Vela de 1 min mais nova",
             s.newest_candle_ms,
@@ -160,6 +157,17 @@ pub fn checks(s: &Snapshot, now_ms: i64) -> [Check; 9] {
         model(s.run.as_ref()),
         alerts(s, now_ms),
     ]
+}
+
+/// The card of the newest event; the top bar calls data late by the same limits.
+pub fn newest_event(s: &Snapshot, now_ms: i64) -> Check {
+    age(
+        "Evento mais novo na rede",
+        s.newest_event_ms,
+        now_ms,
+        (EVENT_OK_MS, EVENT_WARN_MS),
+        "4 a 10 s",
+    )
 }
 
 pub fn service(name: &'static str, service: Option<&Service>) -> Check {
@@ -389,44 +397,39 @@ fn alerts(s: &Snapshot, now_ms: i64) -> Check {
         };
         return check(NAME, State::Unknown, "–", reason);
     };
-    // The daily summary is information, not a warning.
-    let recent: u32 = alerts
-        .iter()
-        .filter(|a| a.kind != "daily_summary" && now_ms.saturating_sub(a.at_ms) <= ALERT_RECENT_MS)
-        .map(|a| a.count)
-        .sum();
-    if recent > 0 {
-        let value = plural(recent, "aviso recente", "avisos recentes");
-        check(NAME, State::Warn, value, "Na última hora:")
+    // Counted as listed; the daily summary alone is information, not a warning.
+    let recent = || alerts.iter().filter(|a| is_recent(a, now_ms));
+    let count: u32 = recent().map(|a| a.count).sum();
+    if count > 0 {
+        let value = plural(count, "aviso recente", "avisos recentes");
+        let state = if recent().any(|a| a.kind != "daily_summary") {
+            State::Warn
+        } else {
+            State::Ok
+        };
+        check(NAME, state, value, "")
     } else if alerts.is_empty() {
         check(NAME, State::Ok, "nenhum", "Nenhum aviso registrado.")
     } else {
-        check(
-            NAME,
-            State::Ok,
-            "nenhum recente",
-            "Nada na última hora. Anteriores:",
-        )
+        check(NAME, State::Ok, "nenhum recente", "Nada na última hora.")
     }
+}
+
+/// Raised within the last hour.
+pub fn is_recent(alert: &AlertLine, now_ms: i64) -> bool {
+    now_ms.saturating_sub(alert.at_ms) <= ALERT_RECENT_MS
 }
 
 /// The alert kinds of `exec::AlertKind`, in the user's words.
 pub fn alert_label(kind: &str) -> &str {
     match kind {
         "collector_stalled" => "coleta parada",
-        "data_gap" => "buraco nos dados",
+        "data_gap" => "período sem dados",
         "daily_loss_lock" => "limite de perda do dia atingido",
-        "kill_switch" => "botão de parada alterado",
+        "kill_switch" => "compras pausadas ou retomadas",
         "daily_summary" => "resumo do dia",
         other => other,
     }
-}
-
-/// The run's result of the day in BNB, with the instant that day started.
-pub fn day_result(run: Option<&PaperStatus>) -> Option<(String, i64)> {
-    let run = run?;
-    let wei: i128 = run.today_result_wei.parse().ok()?;
-    Some((bnb(wei), run.day_start_ms))
 }
 
 /// Signed wei as `+0,07081 BNB`: five decimals, truncated.
@@ -486,6 +489,7 @@ pub mod tests {
 
     pub fn healthy() -> Snapshot {
         Snapshot {
+            amounts: None,
             read_ms: NOW,
             collector: Some(running_service()),
             paper: Some(running_service()),
@@ -614,15 +618,10 @@ pub mod tests {
     }
 
     #[test]
-    fn the_day_result_is_signed_bnb_with_a_comma() {
-        let mut run = healthy().run.unwrap();
-        assert_eq!(day_result(Some(&run)).unwrap().0, "+0,06458 BNB");
-        run.today_result_wei = "-1500000000000000000".into();
-        assert_eq!(day_result(Some(&run)).unwrap().0, "-1,50000 BNB");
-        run.today_result_wei = "0".into();
-        assert_eq!(day_result(Some(&run)).unwrap().0, "0,00000 BNB");
-        run.today_result_wei = "x".into();
-        assert_eq!(day_result(Some(&run)), None);
+    fn an_amount_in_bnb_is_signed_with_a_comma() {
+        assert_eq!(bnb(64_589_218_302_234_523), "+0,06458 BNB");
+        assert_eq!(bnb(-1_500_000_000_000_000_000), "-1,50000 BNB");
+        assert_eq!(bnb(0), "0,00000 BNB");
     }
 
     #[test]

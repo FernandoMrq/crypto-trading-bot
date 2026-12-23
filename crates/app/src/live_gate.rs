@@ -48,7 +48,12 @@ impl Met {
 pub struct Requirement {
     pub name: &'static str,
     pub met: Met,
+    /// The line shown, in plain words.
+    pub title: String,
+    /// How it was judged, files and all; shown on hover.
     pub value: String,
+    /// What is worth reading without hovering.
+    pub note: Option<String>,
 }
 
 /// Where the gate's files are.
@@ -113,30 +118,61 @@ pub fn requirements(
     let model = current
         .and_then(|c| c.run.as_ref())
         .map(|r| r.model.as_str());
+    let still = |have: fn(&Evidence) -> i64, need: i64, unit: &str| {
+        let evidence = evidence.as_ref().filter(|_| !broken)?;
+        let left = need - have(evidence);
+        let verb = if left == 1 { "Falta" } else { "Faltam" };
+        (left > 0).then(|| format!("{verb} {left} dos {need} {unit} de teste"))
+    };
+    // Name, judgement, the count still missing, and whether the text is worth showing.
     [
         (
-            "Dias de operação fictícia deste modelo e configuração",
+            "Dias de teste deste modelo",
             count(|e| e.days, DAYS_NEEDED, "dias"),
+            still(|e| e.days, DAYS_NEEDED, "dias"),
+            false,
         ),
         (
-            "Trades fictícios deste modelo e configuração",
+            "Trades de teste deste modelo",
             count(|e| e.trades as i64, TRADES_NEEDED as i64, "trades"),
+            still(|e| e.trades as i64, TRADES_NEEDED as i64, "trades"),
+            false,
         ),
         (
-            "Veredito \"go\" para o modelo",
+            "Aprovação final do modelo",
             verdict(files, model, &config),
+            None,
+            false,
         ),
-        ("Carteira do robô", wallet(files, &config)),
-        ("Limites de valor", caps(&config)),
-        ("Checklist assinada", checklist(&files.repo, &config)),
-        ("Botão de parada testado", kill_switch(&files.data)),
+        ("Carteira do robô", wallet(files, &config), None, false),
+        ("Limites de valor", caps(&config), None, true),
+        (
+            "Lista de conferência assinada",
+            checklist(&files.repo, &config),
+            None,
+            false,
+        ),
+        (
+            "Pausa de compras testada",
+            kill_switch(&files.data),
+            None,
+            true,
+        ),
         (
             "Comando para operar com dinheiro real",
             missing("o comando para operar com dinheiro real ainda não existe"),
+            None,
+            false,
         ),
     ]
     .into_iter()
-    .map(|(name, (met, value))| Requirement { name, met, value })
+    .map(|(name, (met, value), still, shown)| Requirement {
+        name,
+        met,
+        title: still.unwrap_or_else(|| format!("{name}: {}", met.word())),
+        note: (shown && met == Met::Yes).then(|| value.clone()),
+        value,
+    })
     .collect()
 }
 
