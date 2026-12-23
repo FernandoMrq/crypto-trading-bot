@@ -1,0 +1,5 @@
+grid without trend: timing -13.5%/y +- 3.7, fees paid 12.3%/y
+trend_mom28  397 weeks timing +24.6%/y [+0.4,+49.4] share below zero 0.024 | without the 5 best weeks +13.7
+trend_don    399 weeks timing +28.2%/y [+3.9,+52.9] share below zero 0.012 | without the 5 best weeks +16.9
+trend50_200  348 weeks timing +2.3%/y [-21.2,+26.4] share below zero 0.415 | without the 5 best weeks -9.5
+breakout     404 weeks timing +8.7%/y [-16.1,+32.2] share below zero 0.237 | without the 5 best weeks +0.0

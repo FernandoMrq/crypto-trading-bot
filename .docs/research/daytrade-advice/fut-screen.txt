@@ -1,0 +1,24 @@
+research/../.tmp/orca-dt/fut_screen.py:48: RuntimeWarning: invalid value encountered in divide
+  q=rsum(k['quote'],12); F=[lr(c,w) for w in(1,3,12,48,D)]+[lr(k['oi'],w) for w in(6,12,48,D)]+[f,k['ls_top'],k['ls_all'],lr(k['ls_all'],D),rsum(k['taker'],12)/q,rsum(k['taker'],D)/rsum(k['quote'],D),sd,np.sqrt(rsum(r1**2,12)/12)/np.sqrt(rsum(r1**2,D)/D),q/(rsum(k['quote'],D)/24)]
+BTCUSDT missing % {'open': 0.0, 'oi': 0.02, 'ls_all': 0.02} funding rows 2190
+ETHUSDT missing % {'open': 0.0, 'oi': 0.02, 'ls_all': 0.02} funding rows 2190
+SOLUSDT missing % {'open': 0.68, 'oi': 0.03, 'ls_all': 0.03} funding rows 2265
+XRPUSDT missing % {'open': 0.68, 'oi': 0.02, 'ls_all': 0.02} funding rows 2190
+F1   h=   8 n=  490 days=253 long=65% gross=  +9.4 net=  +3.9 [-53.9,+64.6] 2022 +1.6 2023 +5.9 win=50% 
+F1   h=   4 n=  806 days=253 long=65% gross=  +3.0 net=  -5.2 [-36.6,+26.7] 2022 -9.7 2023 -1.3 win=48% 
+F1   h=  24 n=  317 days=233 long=68% gross= +33.0 net= +32.8 [-55.7,+132.6] 2022 +37.6 2023 +28.6 win=55% 
+F1b  h=   8 n=  454 days=244 long=66% gross=  -2.2 net=  -7.1 [-61.5,+48.7] 2022 -16.0 2023 +0.9 win=49% 
+F1b  h=   4 n=  726 days=244 long=66% gross=  +7.4 net=  -0.8 [-26.0,+28.7] 2022 +0.3 2023 -1.7 win=47% 
+F1b  h=  24 n=  296 days=221 long=70% gross= +26.9 net= +27.3 [-62.4,+120.9] 2022 +23.6 2023 +30.7 win=54% 
+F2   h=   1 n=  500 days=237 long=61% gross=  +2.7 net=  -9.4 [-26.3,+7.4] 2022 -17.2 2023 -4.5 win=49% 
+F2   h=   4 n=  473 days=236 long=62% gross=  -6.9 net= -18.9 [-49.2,+10.2] 2022 -22.4 2023 -16.8 win=47% 
+F2   h=   8 n=  458 days=236 long=62% gross= -20.7 net= -32.6 [-68.9,+1.3] 2022 -40.9 2023 -27.3 win=49% 
+F3   h=   8 n= 2757 days=554 long=50% gross=  +2.6 net= -10.3 [-26.0,+6.4] 2022 -11.7 2023 -9.3 win=42% 
+F3   h=   4 n= 4668 days=560 long=51% gross=  +2.2 net= -10.3 [-20.4,-0.1] 2022 -12.3 2023 -8.9 win=41% 
+F3   h=  24 n= 1299 days=517 long=50% gross=  +1.7 net= -12.5 [-50.4,+25.8] 2022 -28.8 2023 -0.2 win=43% 
+F3b  h=   8 n= 1515 days=479 long=61% gross=  +2.1 net= -11.9 [-31.6,+8.0] 2022 -15.8 2023 -8.8 win=40% 
+F3b  h=   4 n= 2424 days=489 long=63% gross=  +2.5 net= -10.5 [-24.4,+3.0] 2022 -14.1 2023 -7.7 win=41% 
+F3b  h=  24 n=  814 days=432 long=59% gross=  +3.8 net= -12.4 [-61.6,+36.7] 2022 -36.8 2023 +7.3 win=42% 
+trees rows 414576 rank corr 2023 [-0.007, -0.041, 0.033, -0.016]
+T    h=   8 n=  186 days=102 long=40% gross= -16.4 net= -27.9 [-131.9,+60.1] 2022 +nan 2023 -27.9 win=50% 
+ctl  h=   8 n= 8024 days=670 long=49% gross=+146.7 net=+134.7 [+127.2,+143.0] 2022 +164.5 2023 +109.8 win=91% PASS

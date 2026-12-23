@@ -1,0 +1,12 @@
+
+A 2017-2021
+BTC        timing by weekday Mon..Sun +36 +37 +30 +39 +20 +37 +34 mean +33.2 | mean over weekdays: rule +99%/y fall -69% | fixed, same exposure +42% -57% | full +81% -83%
+four coins timing by weekday Mon..Sun +48 +58 +56 +63 +54 +59 +43 mean +54.4 | mean over weekdays: rule +102%/y fall -55% | fixed, same exposure +51% -51% | full +99% -77%
+
+B 2022-2023
+BTC        timing by weekday Mon..Sun +34 -9 -12 +13 +6 +10 +14 mean +7.9 | mean over weekdays: rule +8%/y fall -44% | fixed, same exposure -3% -43% | full -5% -67%
+four coins timing by weekday Mon..Sun +30 +13 +9 +29 +25 +25 +13 mean +20.6 | mean over weekdays: rule +40%/y fall -35% | fixed, same exposure -10% -49% | full -15% -73%
+
+C 2025-06 to 2026-10
+BTC        timing by weekday Mon..Sun +6 +0 -3 +10 +1 +13 +5 mean +4.6 | mean over weekdays: rule -7%/y fall -31% | fixed, same exposure -13% -33% | full -22% -53%
+four coins timing by weekday Mon..Sun +13 -3 -11 -2 +12 +15 +1 mean +3.7 | mean over weekdays: rule -4%/y fall -39% | fixed, same exposure -12% -40% | full -23% -65%

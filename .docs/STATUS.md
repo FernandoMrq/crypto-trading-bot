@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Review the forward paper run (cryptobot-paper) from 2026-12-27 (5 full days and 30 closed trades); the desktop app now watches and controls it"
+next_step: "Train the slow-trend and all-strategies robots by .docs/research/robots-protocol.md, then show several robots in the app; the new-coin paper run is paused by the user since 2026-12-23"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-23
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
@@ -50,7 +50,7 @@ Offline simulation only; locked holdout untouched, no fork or live test.
 its dataset, simulated fills, 40-block latency instead of 4. Reason: pair events reach the store
 14.4 s after the block at the median (25 s at p75, 132 s at p90; 160,947 rows over 3 h, catch-ups
 included), about 32 blocks, and the study's edge was already not distinguishable from zero at 20.
-Review from 2026-12-27, with 5 full days and at least 30 closed trades. Operation: `ops/runbook.md`.
+Review suspended: the user paused this run on 2026-12-23. Operation: `ops/runbook.md`.
 
 **Data delay cut on 2026-12-22 at 17:01 (-03:00), in the middle of that run.** Same script before
 (2.5 h) and after (1.8 h):
