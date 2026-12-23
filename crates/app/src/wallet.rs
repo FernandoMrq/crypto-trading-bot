@@ -59,19 +59,20 @@ fn parse(line: &str) -> Option<Wallet> {
     })
 }
 
-fn tail(path: &Path) -> std::io::Result<String> {
+/// The last `cap` bytes of a regular file, and whether something before them was left out.
+pub fn tail(path: &Path, cap: u64) -> std::io::Result<(String, bool)> {
     let mut file = exec::open_regular(path)?;
-    let from = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    let from = file.metadata()?.len().saturating_sub(cap);
     file.seek(SeekFrom::Start(from))?;
     let mut bytes = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    file.take(cap).read_to_end(&mut bytes)?;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), from > 0))
 }
 
 /// The wallet in `paper`. A damaged line is passed over for the valid one before it.
 pub fn read(paper: &Path) -> Stored {
-    let text = match tail(&paper.join(FILE)) {
-        Ok(text) => text,
+    let text = match tail(&paper.join(FILE), TAIL_BYTES) {
+        Ok((text, _)) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Stored::default(),
         Err(e) => {
             return Stored {
@@ -95,22 +96,27 @@ pub fn read(paper: &Path) -> Stored {
 
 /// Adds `wallet` as the current one. Nothing earlier is changed.
 pub fn append(paper: &Path, at_ms: i64, wallet: Wallet) -> std::io::Result<()> {
-    std::fs::create_dir_all(paper)?;
+    let line = json!({"at_ms": at_ms, "initial_wei": wallet.initial_wei.to_string(),
+        "since_ms": wallet.since_ms});
+    append_line(paper, FILE, &line.to_string())
+}
+
+/// Adds one line to `name` in `folder`, creating both.
+pub fn append_line(folder: &Path, name: &str, line: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
         // Not through a link, and a pipe with nobody reading fails instead of waiting.
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(paper.join(FILE))?;
+        .open(folder.join(name))?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(std::io::Error::other("wallet.jsonl is not a regular file"));
+        let why = format!("{name} is not a regular file");
+        return Err(std::io::Error::other(why));
     }
-    let mut line = json!({"at_ms": at_ms, "initial_wei": wallet.initial_wei.to_string(),
-        "since_ms": wallet.since_ms})
-    .to_string();
-    line.push('\n');
+    let mut line = format!("{line}\n");
     // A line cut short by a crash must not swallow this one.
     if meta.len() > 0 {
         let mut last = [0u8];

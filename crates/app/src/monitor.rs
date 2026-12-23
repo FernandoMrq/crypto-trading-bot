@@ -873,14 +873,19 @@ fn price(ui: &mut Ui, trade: &Trade, data: &ChartData) {
         });
 }
 
-fn plot<'a>(
+pub fn plot<'a>(
     id: impl std::hash::Hash + std::fmt::Debug,
     height: f32,
     y: impl Fn(GridMark) -> String + 'a,
 ) -> Plot<'a> {
     let time = |mark: GridMark, range: &RangeInclusive<f64>| {
-        let long = range.end() - range.start() > 20.0 * 3_600_000.0;
-        clock(mark.value, if long { "%d/%m %H:%M" } else { "%H:%M" })
+        let hours = (range.end() - range.start()) / 3_600_000.0;
+        let format = match hours {
+            h if h > 10.0 * 24.0 => "%d/%m",
+            h if h > 20.0 => "%d/%m %H:%M",
+            _ => "%H:%M",
+        };
+        clock(mark.value, format)
     };
     // Labels in the muted ink at full strength: faded ones are unreadable.
     Plot::new(id)
@@ -913,7 +918,10 @@ fn time_marks(input: GridInput) -> Vec<GridMark> {
         .into_iter()
         .map(|m| m * MINUTE)
         .find(|step| (to - from) / step <= 7.0)
-        .unwrap_or(1440.0 * MINUTE);
+        .unwrap_or_else(|| {
+            let day = 1440.0 * MINUTE;
+            ((to - from) / (7.0 * day)).ceil().max(1.0) * day
+        });
     marks(input.bounds, step)
 }
 
@@ -930,7 +938,7 @@ fn value_marks(input: GridInput) -> Vec<GridMark> {
 }
 
 /// Decimal places that tell two marks `step` apart.
-fn places(step: f64) -> usize {
+pub fn places(step: f64) -> usize {
     (-step.log10().floor()).max(0.0) as usize
 }
 
@@ -946,7 +954,7 @@ fn marks((from, to): (f64, f64), step: f64) -> Vec<GridMark> {
         .collect()
 }
 
-fn hovered(hover: &HoverPosition<'_>) -> PlotPoint {
+pub fn hovered(hover: &HoverPosition<'_>) -> PlotPoint {
     match hover {
         HoverPosition::NearDataPoint { position, .. } | HoverPosition::Elsewhere { position } => {
             *position
@@ -1011,13 +1019,13 @@ fn lists(
 
 /// A column: its header, whether it holds numbers (right aligned), and its width; zero
 /// takes what the others leave.
-struct Column {
+pub struct Column {
     name: String,
-    number: bool,
+    pub number: bool,
     width: f32,
 }
 
-fn text_column(name: &str, width: f32) -> Column {
+pub fn text_column(name: &str, width: f32) -> Column {
     Column {
         name: name.to_owned(),
         number: false,
@@ -1025,7 +1033,7 @@ fn text_column(name: &str, width: f32) -> Column {
     }
 }
 
-fn number_column(name: impl Into<String>, width: f32) -> Column {
+pub fn number_column(name: impl Into<String>, width: f32) -> Column {
     Column {
         name: name.into(),
         number: true,
@@ -1033,7 +1041,7 @@ fn number_column(name: impl Into<String>, width: f32) -> Column {
     }
 }
 
-fn columns(columns: &[Column], row: Rect) -> Vec<Rect> {
+pub fn columns(columns: &[Column], row: Rect) -> Vec<Rect> {
     let fixed: f32 = columns.iter().map(|c| c.width).sum();
     let flexible = (row.width() - fixed).max(80.0);
     let mut x = row.left() + 6.0;
@@ -1052,7 +1060,7 @@ fn columns(columns: &[Column], row: Rect) -> Vec<Rect> {
         .collect()
 }
 
-fn cell(ui: &mut Ui, rect: Rect, number: bool, add: impl FnOnce(&mut Ui)) {
+pub fn cell(ui: &mut Ui, rect: Rect, number: bool, add: impl FnOnce(&mut Ui)) {
     let (layout, rect) = if number {
         // Air between a number and what follows it.
         let rect = rect.with_max_x(rect.max.x - 14.0);
@@ -1066,7 +1074,7 @@ fn cell(ui: &mut Ui, rect: Rect, number: bool, add: impl FnOnce(&mut Ui)) {
     add(&mut child);
 }
 
-fn value(ui: &mut Ui, text: impl Into<String>) {
+pub fn value(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text).color(TEXT).size(13.0));
 }
 
@@ -1107,7 +1115,7 @@ fn pair_cell(ui: &mut Ui, rect: Rect, pair: &str) {
 
 /// A header and only the rows in view; `row` gets the index, newest first. `id` names the
 /// list's scroll position, which a change of headers must not lose.
-fn table(
+pub fn table(
     ui: &mut Ui,
     id: &str,
     heads: &[Column],
@@ -1145,7 +1153,7 @@ const CONFIDENCE: &str = "Confiança do modelo";
 
 /// A whole row that opens details; Enter and Space on a focused one count as a click.
 /// `name` is what a screen reader hears.
-fn open_row(ui: &mut Ui, selected: bool, name: impl Fn() -> String) -> (Rect, bool) {
+pub fn open_row(ui: &mut Ui, selected: bool, name: impl Fn() -> String) -> (Rect, bool) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name()));
     if selected {
@@ -1195,7 +1203,8 @@ pub fn held(ms: i64) -> String {
     match s {
         0..60 => format!("{s} s"),
         60..3600 => format!("{} min {} s", s / 60, s % 60),
-        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        3600..172_800 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        _ => format!("{} d {} h", s / 86_400, s % 86_400 / 3600),
     }
 }
 

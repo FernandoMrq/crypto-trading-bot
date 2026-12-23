@@ -9,6 +9,7 @@ use exec::PaperStatus;
 use crate::audit::Ledger;
 use crate::live_gate::Requirement;
 use crate::money::Amounts;
+use crate::robots;
 use crate::wallet::Book;
 
 const SECOND: i64 = 1_000;
@@ -127,6 +128,8 @@ pub struct Snapshot {
     pub proof: Option<Arc<Snapshot>>,
     /// Why real money is off.
     pub gate: Vec<Requirement>,
+    /// The robots' units and what the candle robots wrote.
+    pub robots: Arc<robots::Reading>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -660,6 +663,7 @@ pub mod tests {
             rebuild: None,
             proof: None,
             gate: Vec::new(),
+            robots: Arc::default(),
         }
     }
 

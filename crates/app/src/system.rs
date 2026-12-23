@@ -18,6 +18,7 @@ use crate::audit::{AuditTail, Ledger, read_real};
 use crate::health::{AlertLine, Disk, Pace, Service, Snapshot};
 use crate::live_gate::{self, Files};
 use crate::money::{self, Amounts, PRICE_MAX_AGE_MS, Prices, Start};
+use crate::robots::{self, ROBOTS};
 use crate::wallet::{self, Book};
 
 pub const COLLECTOR_UNIT: &str = "cryptobot-collect.service";
@@ -46,6 +47,8 @@ const PRICE_SWEEP_MS: i64 = 30 * 1000;
 /// Where a token's snapshot is looked for around its purchase.
 const SNAPSHOT_BEFORE_MS: i64 = 10 * 60 * 1000;
 const SNAPSHOT_AFTER_MS: i64 = 60 * 1000;
+/// How far back the newest BNB candle is looked for without a history.
+const PRICE_NOW_MS: i64 = 5 * 60 * 1000;
 
 /// Runs a program and returns its stdout, or what it said went wrong, giving up after
 /// `limit`; the one seam tests replace.
@@ -169,7 +172,11 @@ impl<S: System> Reader<S> {
         let root = self.files.data.clone();
         let paper = root.join("paper");
         let run_dir = newest_run(&paper, now_ms);
-        let services = show(&self.system, &[COLLECTOR_UNIT, PAPER_UNIT]).ok();
+        let units: Vec<&str> = [COLLECTOR_UNIT]
+            .into_iter()
+            .chain(ROBOTS.iter().map(|robot| robot.unit))
+            .collect();
+        let services = show(&self.system, &units).ok();
         let [events, candles, snapshots] = &mut self.tails;
         let newest = |table, tail| {
             newest_available_at(&root, table, now_ms, tail)
@@ -195,7 +202,9 @@ impl<S: System> Reader<S> {
         self.newest_candle_ms = newest_candle_ms;
         let (amounts, book) = self.figures(ledger.as_deref(), &paper, run_dir.as_deref());
         self.total_differs_since = differs.then(|| self.total_differs_since.unwrap_or(now_ms));
+        let robots = Arc::new(self.robots(services.as_deref(), now_ms));
         Snapshot {
+            robots,
             run,
             ledger,
             total_differs_since: self.total_differs_since,
@@ -215,6 +224,54 @@ impl<S: System> Reader<S> {
             gate,
             proof: self.proof(now_ms),
         }
+    }
+
+    fn robots(&self, services: Option<&str>, now_ms: i64) -> robots::Reading {
+        let folder = self.files.data.join("robots");
+        let data = ROBOTS.each_ref().map(|robot| {
+            if robot.is_new_coins() {
+                robots::Data::default()
+            } else {
+                robots::read(&folder.join(robot.id))
+            }
+        });
+        let priced = data.iter().any(|d| d.status.is_some());
+        robots::Reading {
+            services: ROBOTS.each_ref().map(|robot| service(services, robot.unit)),
+            bnb: priced.then(|| self.bnb_price(now_ms)).flatten(),
+            data,
+        }
+    }
+
+    /// The newest BNB price no older than a day: from the history, or from the last minutes
+    /// of candles while there is none.
+    fn bnb_price(&self, now_ms: i64) -> Option<f64> {
+        let history = self.history.as_ref().filter(|h| h.complete);
+        if let Some(price) = history.and_then(|h| money::price_at(&h.prices, now_ms)) {
+            return Some(price);
+        }
+        let newest = self.newest_candle_ms?;
+        let after = newest.saturating_sub(PRICE_NOW_MS);
+        let prices = self.scan_bnb(after, newest)?.into_iter().collect();
+        money::price_at(&prices, now_ms)
+    }
+
+    /// BNB's 1 min closes that arrived in the span, each with its own time.
+    fn scan_bnb(&self, after_ms: i64, to_ms: i64) -> Option<Vec<(i64, f64)>> {
+        let candles = scan_range_at(
+            &self.files.data,
+            &self.candles,
+            Cursor::end_of(after_ms),
+            Cursor::end_of(to_ms),
+            // There are 1 s candles too, sixty times as many.
+            |k: &Kline| k.symbol == "BNBUSDT" && k.interval == "1m",
+        )
+        .ok()?;
+        let priced = candles.into_iter().filter_map(|candle| {
+            let price = candle.close.parse::<f64>().ok()?;
+            (price.is_finite() && price > 0.0).then_some((candle.close_time_ms, price))
+        });
+        Some(priced.collect())
     }
 
     /// The second run, read as the first one is, under the wallet of its own folder.
@@ -310,25 +367,14 @@ impl<S: System> Reader<S> {
             history.read_ms
         };
         // A failed reading is tried again with the next snapshot.
-        let Ok(candles) = scan_range_at(
-            &self.files.data,
-            &self.candles,
-            Cursor::end_of(after),
-            Cursor::end_of(to),
-            // There are 1 s candles too, sixty times as many.
-            |k: &Kline| k.symbol == "BNBUSDT" && k.interval == "1m",
-        ) else {
+        let Some(candles) = self.scan_bnb(after, to) else {
             return false;
         };
-        for candle in candles {
-            // Keyed by its own time: an old candle can arrive late.
-            if let Ok(price) = candle.close.parse::<f64>()
-                && price.is_finite()
-                && price > 0.0
-            {
-                history.prices.insert(candle.close_time_ms, price);
-            }
-        }
+        let Some(history) = &mut self.history else {
+            return false;
+        };
+        // Keyed by its own time: an old candle can arrive late.
+        history.prices.extend(candles);
         if sweep {
             history.swept_ms = to;
         }

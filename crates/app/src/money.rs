@@ -122,6 +122,15 @@ fn shown_cents(micro: i128) -> i128 {
     micro.saturating_add(half) / MICRO_PER_CENT
 }
 
+/// An amount kept in USDT, with its worth in BNB at `price`; zero without one.
+pub fn from_usdt(micro_usdt: i128, price: Option<f64>) -> Money {
+    let wei = price.map_or(0.0, |p| (micro_usdt as f64 / MICRO / p * 1e18).round());
+    Money {
+        wei: wei as i128,
+        micro_usdt,
+    }
+}
+
 /// `wei` at a price already chosen, as a statement's `rate` is.
 pub fn at_rate(wei: i128, rate: Option<f64>) -> Money {
     let micro = rate.map_or(0.0, |p| (wei as f64 / 1e18 * p * MICRO).round());

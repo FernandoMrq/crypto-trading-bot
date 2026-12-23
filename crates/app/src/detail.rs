@@ -19,7 +19,7 @@ const NOT_MEASURED: &str = "não medido";
 const NOT_YET: &str = "ainda não medido";
 
 /// `id` is one per kind of window: an area keeps the size of what it showed last.
-fn modal<T>(
+pub fn modal<T>(
     ctx: &egui::Context,
     id: impl std::hash::Hash + std::fmt::Debug,
     width: f32,
@@ -118,7 +118,7 @@ fn text(ui: &mut Ui, value: impl Into<String>) {
 }
 
 /// Label and value, two of them to a line.
-fn facts(ui: &mut Ui, id: &str, facts: &[(&str, String)]) {
+pub fn facts(ui: &mut Ui, id: &str, facts: &[(&str, String)]) {
     Grid::new(id)
         .num_columns(4)
         .spacing([14.0, 3.0])
@@ -134,7 +134,7 @@ fn facts(ui: &mut Ui, id: &str, facts: &[(&str, String)]) {
         });
 }
 
-fn written(money: Money, currency: Currency) -> String {
+pub fn written(money: Money, currency: Currency) -> String {
     format!("{} {}", money::plain(money, currency), currency.name())
 }
 
@@ -558,6 +558,8 @@ mod tests {
         assert_eq!(held(55_000), "55 s");
         assert_eq!(held(115_000), "1 min 55 s");
         assert_eq!(held(7_500_000), "2 h 5 min");
+        assert_eq!(held(47 * 3_600_000), "47 h 0 min");
+        assert_eq!(held(50 * 3_600_000), "2 d 2 h");
         assert_eq!(
             tokens(25_094_716_565_639_936_760, Some(18)).as_deref(),
             Some("25,0947")

@@ -1,20 +1,21 @@
-//! Everything the window can change: the stop flag, and start, stop and restart of two
-//! units named by constants. Every outcome is read back from the flag or from systemd,
-//! never assumed from the click. Real money has no control here, only the reasons it is off.
+//! Everything the window can change: the stop flag, the robots' `control.jsonl`, and start,
+//! stop, enable and disable of units named by constants. Every service outcome is read back
+//! from systemd, never assumed from the click. Real money has no control here, only the
+//! reasons it is off.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align, Button, CornerRadius, Id, Layout, Modal, RichText, Role, Sense, Stroke, Ui,
-    WidgetInfo, vec2,
+    self, Align, Button, Id, Layout, Modal, RichText, Role, Sense, Stroke, Ui, WidgetInfo, vec2,
 };
 use exec::{AlertKind, Alerter, AlertsConfig, KillSwitch};
 
 use crate::health::{self, Snapshot, State};
 use crate::live_gate::Met;
+use crate::robots::{Robot, Usdt};
 use crate::system::{self, COLLECTOR_UNIT, PAPER_UNIT, SERVICE_LIMIT, SYSTEMCTL, System};
-use crate::{CARD, EDGE, MUTED, TEXT, card_frame, muted, state_icon};
+use crate::{CARD, EDGE, MINT, MUTED, TEXT, card_frame, muted, state_icon};
 
 /// Seconds a new run needs per hour of data it replays: 36 h took 377 s on 2026-12-23.
 const REPLAY_S_PER_HOUR: i64 = 10;
@@ -31,51 +32,89 @@ pub enum Action {
     Stop,
     Restart,
     RestartCollector,
+    /// A robot's switch: start and enable, or stop and disable.
+    On(&'static Robot),
+    Off(&'static Robot),
+    /// Written to a candle robot's `control.jsonl`.
+    PauseRobot(&'static Robot),
+    ResumeRobot(&'static Robot),
+    Reset(&'static Robot, Usdt),
 }
 
 impl Action {
-    /// The `systemctl` verb and unit; the stop flag needs neither.
-    fn unit(self) -> Option<(&'static str, &'static str)> {
+    /// The `systemctl` verb and unit; the stop flag and the robots' files need neither.
+    fn unit(self) -> Option<(&'static [&'static str], &'static str)> {
         match self {
             Action::Pause | Action::Resume => None,
-            Action::Start => Some(("start", PAPER_UNIT)),
-            Action::Stop => Some(("stop", PAPER_UNIT)),
-            Action::Restart => Some(("restart", PAPER_UNIT)),
-            Action::RestartCollector => Some(("restart", COLLECTOR_UNIT)),
+            Action::PauseRobot(_) | Action::ResumeRobot(_) | Action::Reset(..) => None,
+            Action::Start => Some((&["start"], PAPER_UNIT)),
+            Action::Stop => Some((&["stop"], PAPER_UNIT)),
+            Action::Restart => Some((&["restart"], PAPER_UNIT)),
+            Action::RestartCollector => Some((&["restart"], COLLECTOR_UNIT)),
+            Action::On(robot) => Some((&["enable", "--now"], robot.unit)),
+            Action::Off(robot) => Some((&["disable", "--now"], robot.unit)),
         }
     }
 
-    fn label(self) -> &'static str {
+    /// The candle robot the action is about, if it is about one.
+    fn candle(self) -> Option<&'static Robot> {
         match self {
-            Action::Pause => "Pausar compras",
-            Action::Resume => "Retomar compras",
-            Action::Start => "Iniciar robô",
-            Action::Stop => "Parar robô",
-            Action::Restart => "Reiniciar robô",
-            Action::RestartCollector => "Reiniciar coletor",
+            Action::On(robot) | Action::Off(robot) => Some(robot),
+            Action::PauseRobot(robot) | Action::ResumeRobot(robot) | Action::Reset(robot, _) => {
+                Some(robot)
+            }
+            _ => None,
+        }
+        .filter(|robot| !robot.is_new_coins())
+    }
+
+    fn label(self) -> String {
+        match self {
+            Action::Pause => "Pausar compras".into(),
+            Action::Resume => "Retomar compras".into(),
+            Action::Start => "Iniciar robô".into(),
+            Action::Stop => "Parar robô".into(),
+            Action::Restart => "Reiniciar robô".into(),
+            Action::RestartCollector => "Reiniciar coletor".into(),
+            Action::On(robot) => format!("Ligar {}", robot.name),
+            Action::Off(robot) => format!("Desligar {}", robot.name),
+            Action::PauseRobot(robot) => format!("Pausar {}", robot.name),
+            Action::ResumeRobot(robot) => format!("Retomar {}", robot.name),
+            Action::Reset(robot, _) => format!("Zerar {}", robot.name),
         }
     }
 
-    fn doing(self) -> &'static str {
+    fn doing(self) -> String {
         match self {
-            Action::Pause => "Pausando as compras",
-            Action::Resume => "Retomando as compras",
-            Action::Start => "Iniciando o robô",
-            Action::Stop => "Parando o robô",
-            Action::Restart => "Reiniciando o robô",
-            Action::RestartCollector => "Reiniciando o coletor",
+            Action::Pause => "Pausando as compras".into(),
+            Action::Resume => "Retomando as compras".into(),
+            Action::Start => "Iniciando o robô".into(),
+            Action::Stop => "Parando o robô".into(),
+            Action::Restart => "Reiniciando o robô".into(),
+            Action::RestartCollector => "Reiniciando o coletor".into(),
+            Action::On(robot) => format!("Ligando {}", robot.name),
+            Action::Off(robot) => format!("Desligando {}", robot.name),
+            Action::PauseRobot(robot) => format!("Pausando {}", robot.name),
+            Action::ResumeRobot(robot) => format!("Retomando {}", robot.name),
+            Action::Reset(robot, _) => format!("Zerando {}", robot.name),
         }
     }
 
-    /// Said only once systemd shows it; the stop flag words its own.
-    fn done(self) -> &'static str {
+    /// Said only once systemd shows it, or once the robot's file holds it; the stop flag
+    /// words its own.
+    pub fn done(self) -> String {
         match self {
-            Action::Pause => "Compras pausadas.",
-            Action::Resume => "Compras retomadas.",
-            Action::Start => "Robô iniciado.",
-            Action::Stop => "Robô parado.",
-            Action::Restart => "Robô reiniciado.",
-            Action::RestartCollector => "Coletor reiniciado.",
+            Action::Pause => "Compras pausadas.".into(),
+            Action::Resume => "Compras retomadas.".into(),
+            Action::Start => "Robô iniciado.".into(),
+            Action::Stop => "Robô parado.".into(),
+            Action::Restart => "Robô reiniciado.".into(),
+            Action::RestartCollector => "Coletor reiniciado.".into(),
+            Action::On(robot) => format!("{}: ligado.", robot.name),
+            Action::Off(robot) => format!("{}: desligado.", robot.name),
+            Action::PauseRobot(robot) => format!("{}: pausa pedida ao robô.", robot.name),
+            Action::ResumeRobot(robot) => format!("{}: retomada pedida ao robô.", robot.name),
+            Action::Reset(robot, _) => format!("{}: reinício pedido ao robô.", robot.name),
         }
     }
 }
@@ -174,8 +213,13 @@ impl StopFlag {
 /// actions, which are not a service's. Blocks for as long as systemd does, up to
 /// `SERVICE_LIMIT`.
 pub fn perform<S: System>(system: &S, action: Action, now_ms: i64) -> Option<Outcome> {
-    let (verb, unit) = action.unit()?;
-    let args = ["--user", verb, unit].map(OsStr::new);
+    let (verbs, unit) = action.unit()?;
+    let args: Vec<&OsStr> = ["--user"]
+        .iter()
+        .chain(verbs)
+        .chain([&unit])
+        .map(OsStr::new)
+        .collect();
     let command = system.output(SYSTEMCTL, &args, SERVICE_LIMIT);
     let shown = system::show(system, &[unit]).ok();
     let state = system::service(shown.as_deref(), unit);
@@ -191,9 +235,13 @@ pub fn perform<S: System>(system: &S, action: Action, now_ms: i64) -> Option<Out
         |since: Option<i64>| since.is_some_and(|ms| ms >= now_ms.saturating_sub(1_000));
     let reached = state.as_ref().is_some_and(|s| {
         let active = s.active_state == "active";
+        let stopped = matches!(s.active_state.as_str(), "inactive" | "failed");
+        let enabled = s.unit_file_state == "enabled";
         match action {
             Action::Start => active,
-            Action::Stop => matches!(s.active_state.as_str(), "inactive" | "failed"),
+            Action::Stop => stopped,
+            Action::On(_) => active && enabled,
+            Action::Off(_) => stopped && !enabled,
             _ => active && started_now(s.since_ms),
         }
     });
@@ -224,6 +272,8 @@ pub struct View {
     pub outcome: Option<Outcome>,
     /// How the last pause or resume ended, apart from the services.
     pub pressed: Option<Pressed>,
+    /// How the last order written to a candle robot ended.
+    pub written: Option<Outcome>,
     /// Picked up by the window, in the order of the clicks.
     pub requests: Vec<Action>,
     /// The data folder in use, and whether it is another than the services'.
@@ -240,8 +290,8 @@ impl View {
     }
 
     /// A pause is the emergency stop and needs one click; everything else asks first.
-    fn ask(&mut self, action: Action, now_ms: i64) {
-        if action == Action::Pause {
+    pub fn ask(&mut self, action: Action, now_ms: i64) {
+        if matches!(action, Action::Pause | Action::PauseRobot(_)) {
             self.run(action, now_ms);
         } else {
             self.confirm = Some(action);
@@ -251,6 +301,7 @@ impl View {
     fn run(&mut self, action: Action, now_ms: i64) {
         self.confirm = None;
         if action.unit().is_some() {
+            self.written = None;
             self.outcome = None;
             self.busy = Some((action, now_ms));
         }
@@ -297,6 +348,9 @@ fn outcome_line(ui: &mut Ui, outcome: &Outcome) {
 pub fn progress(ui: &mut Ui, view: &View, now_ms: i64) {
     if let Some(pressed) = &view.pressed {
         outcome_line(ui, &pressed.outcome);
+    }
+    if let Some(written) = &view.written {
+        outcome_line(ui, written);
     }
     if let Some((action, since)) = view.busy {
         ui.horizontal(|ui| {
@@ -406,27 +460,37 @@ fn status_line(ui: &mut Ui, state: State, text: &str) {
     });
 }
 
-/// A switch that only shows: nothing reads it and nothing can turn it.
-fn locked_switch(ui: &mut Ui) {
-    let (rect, response) = ui.allocate_exact_size(vec2(44.0, 22.0), Sense::hover());
+/// A switch that says where it is by its place as much as by its color; `name` is what a
+/// screen reader hears.
+pub fn switch(ui: &mut Ui, on: bool, enabled: bool, name: &str) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(44.0, 22.0), sense);
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, name));
+    let (fill, knob) = match (on, enabled) {
+        (true, true) => (MINT, CARD),
+        (false, true) => (EDGE, TEXT),
+        (_, false) => (CARD, MUTED),
+    };
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::same(11),
-        CARD,
-        Stroke::new(1.5, MUTED),
-        egui::StrokeKind::Inside,
-    );
-    painter.circle_filled(rect.left_center() + vec2(11.0, 0.0), 7.0, MUTED);
-    response.widget_info(|| {
-        WidgetInfo::selected(Role::CheckBox, false, false, "Ligar com dinheiro real")
-    });
+    let edge = Stroke::new(1.0, MUTED);
+    painter.rect(rect, 11.0, fill, edge, egui::StrokeKind::Inside);
+    let x = if on { rect.width() - 11.0 } else { 11.0 };
+    painter.circle_filled(rect.left_center() + vec2(x, 0.0), 7.0, knob);
+    if response.has_focus() {
+        let ring = Stroke::new(2.0, TEXT);
+        painter.rect_stroke(rect.expand(2.0), 11.0, ring, egui::StrokeKind::Outside);
+    }
+    response
 }
 
 fn real_money(ui: &mut Ui, snapshot: &Snapshot) {
     panel(ui, "Dinheiro real", |ui| {
         ui.horizontal(|ui| {
-            locked_switch(ui);
+            switch(ui, false, false, "Ligar com dinheiro real");
             ui.label(RichText::new("Ligar com dinheiro real").color(TEXT));
             ui.label(muted("· trancado"));
         });
@@ -466,6 +530,28 @@ fn replay_time(from_ms: i64, now_ms: i64) -> String {
     format!("cerca de {minutes} min")
 }
 
+/// A pause of `robot`: the stop flag for new coins, its file for the others.
+pub fn pause_of(robot: &'static Robot) -> Action {
+    if robot.is_new_coins() {
+        Action::Pause
+    } else {
+        Action::PauseRobot(robot)
+    }
+}
+
+/// Whether `robot` already opens nothing new, or was asked to.
+pub fn is_paused(snapshot: Option<&Snapshot>, robot: &Robot) -> bool {
+    snapshot.is_some_and(|s| {
+        if robot.is_new_coins() {
+            return s.buys_paused;
+        }
+        s.robots
+            .data
+            .get(robot.index())
+            .is_some_and(|d| d.pause_asked)
+    })
+}
+
 /// The title and what happens, in the words of the person who has to decide.
 fn confirmation(action: Action, snapshot: Option<&Snapshot>, now_ms: i64) -> Vec<String> {
     let run = snapshot
@@ -483,7 +569,34 @@ fn confirmation(action: Action, snapshot: Option<&Snapshot>, now_ms: i64) -> Vec
             .to_owned(),
     };
     let mut lines = match action {
-        Action::Pause => Vec::new(),
+        Action::Pause | Action::PauseRobot(_) => Vec::new(),
+        Action::On(robot) if robot.is_new_coins() => vec![
+            format!("Começa uma nova execução, que {replay}."),
+            "Ele passa a ligar sozinho com o computador.".to_owned(),
+        ],
+        Action::On(_) => vec![
+            "O robô liga agora, com dinheiro fictício, e volta sozinho quando o computador \
+             ligar."
+                .to_owned(),
+        ],
+        Action::Off(robot) => {
+            let pause = "Pausar: o robô não abre posições novas; as abertas fecham pelas \
+                         regras dele.";
+            let off = if robot.is_new_coins() {
+                "Desligar: a execução termina e as posições abertas dela ficam sem venda."
+            } else {
+                "Desligar: o robô para; as posições abertas ficam paradas até ele voltar."
+            };
+            let boot = "Desligado, ele não liga sozinho com o computador.";
+            vec![pause.to_owned(), off.to_owned(), boot.to_owned()]
+        }
+        Action::ResumeRobot(_) => {
+            vec!["O robô volta a abrir posições na próxima decisão.".to_owned()]
+        }
+        Action::Reset(_, start) => vec![format!(
+            "O robô fecha as posições fictícias, arquiva o histórico e recomeça com {} USDT.",
+            start.written().replace('.', ",")
+        )],
         Action::Resume => vec![
             "O robô volta a poder comprar a partir da próxima decisão. O que foi recusado \
              durante a pausa não é comprado depois nesta execução."
@@ -543,7 +656,7 @@ pub fn confirm(ctx: &egui::Context, snapshot: Option<&Snapshot>, view: &mut View
     let frame = card_frame(EDGE).inner_margin(20);
     let modal = Modal::new(Id::unique("confirm")).frame(frame);
     let response = modal.show(ctx, |ui| {
-        ui.set_width(460.0);
+        ui.set_width(520.0);
         let title = format!("{}?", action.label());
         ui.label(RichText::new(title).color(TEXT).strong().size(18.0));
         for line in confirmation(action, snapshot, now_ms) {
@@ -556,13 +669,30 @@ pub fn confirm(ctx: &egui::Context, snapshot: Option<&Snapshot>, view: &mut View
         ui.horizontal(|ui| {
             // The window behind takes no click while this is open.
             let paused = snapshot.is_some_and(|s| s.buys_paused);
-            if !paused && ui.button("Pausar compras agora").clicked() {
+            let off = matches!(action, Action::Off(_));
+            // About the run of new coins, so not offered over another robot's question.
+            if !off
+                && !paused
+                && action.candle().is_none()
+                && ui.button("Pausar compras agora").clicked()
+            {
                 view.run(Action::Pause, now_ms);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let free = action.unit().is_none() || view.busy.is_none();
-                if ui.add_enabled(free, Button::new("Confirmar")).clicked() {
+                let yes = if off {
+                    "Desligar o serviço"
+                } else {
+                    "Confirmar"
+                };
+                if ui.add_enabled(free, Button::new(yes)).clicked() {
                     view.run(action, now_ms);
+                }
+                if let Action::Off(robot) = action
+                    && !is_paused(snapshot, robot)
+                    && ui.button("Pausar (não abre novas posições)").clicked()
+                {
+                    view.run(pause_of(robot), now_ms);
                 }
                 if ui.button("Cancelar").clicked() {
                     view.confirm = None;
@@ -591,6 +721,7 @@ mod tests {
         calls: RefCell<Vec<String>>,
         fails: bool,
         state: &'static str,
+        unit_file: &'static str,
         since_s: i64,
     }
 
@@ -600,6 +731,7 @@ mod tests {
                 calls: RefCell::default(),
                 fails: false,
                 state,
+                unit_file: "",
                 since_s,
             }
         }
@@ -624,8 +756,9 @@ mod tests {
                 .push(format!("{program} {}", line.join(" ")));
             if line[1] == "show" {
                 return Ok(format!(
-                    "Id={}\nLoadState=loaded\nActiveState={}\nActiveEnterTimestamp=@{}\n",
-                    line[2], self.state, self.since_s
+                    "Id={}\nLoadState=loaded\nActiveState={}\nActiveEnterTimestamp=@{}\n\
+                     UnitFileState={}\n",
+                    line[2], self.state, self.since_s, self.unit_file
                 ));
             }
             if self.fails {
@@ -644,6 +777,46 @@ mod tests {
         )
         .unwrap();
         StopFlag::new(dir, dir)
+    }
+
+    #[test]
+    fn a_switch_enables_or_disables_the_unit_and_says_what_systemd_shows() {
+        let trend = &crate::robots::ROBOTS[1];
+        for (action, state, file, verbs, ok) in [
+            (Action::On(trend), "active", "enabled", "enable --now", true),
+            (
+                Action::On(trend),
+                "active",
+                "disabled",
+                "enable --now",
+                false,
+            ),
+            (
+                Action::Off(trend),
+                "inactive",
+                "disabled",
+                "disable --now",
+                true,
+            ),
+            (
+                Action::Off(trend),
+                "active",
+                "disabled",
+                "disable --now",
+                false,
+            ),
+        ] {
+            let mut systemd = Fake::showing(state, 0);
+            systemd.unit_file = file;
+
+            let outcome = perform(&systemd, action, 5).unwrap();
+
+            assert_eq!(outcome.ok, ok, "{verbs} {state} {file}: {outcome:?}");
+            assert_eq!(
+                systemd.calls.borrow()[0],
+                format!("{SYSTEMCTL} --user {verbs} {}", trend.unit)
+            );
+        }
     }
 
     #[test]

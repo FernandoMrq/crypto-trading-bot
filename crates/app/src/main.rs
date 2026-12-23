@@ -9,6 +9,8 @@ mod health;
 mod live_gate;
 mod money;
 mod monitor;
+mod robots;
+mod robots_screen;
 mod system;
 mod wallet;
 
@@ -30,6 +32,7 @@ use controls::{Action, Outcome, StopFlag};
 use health::{AlertLine, Check, Snapshot, State};
 use money::{Amounts, Currency, Rates};
 use monitor::Chart;
+use robots::Robot;
 use system::System;
 
 /// A reading costs a few file checks and two short commands.
@@ -59,7 +62,11 @@ const GAP: f32 = 14.0;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 enum Screen {
     #[default]
+    Robots,
+    /// One candle robot, opened from its card.
+    Robot(&'static Robot),
     Health,
+    /// The run of new coins, opened from its card.
     Live,
     Controls,
 }
@@ -70,6 +77,7 @@ struct View {
     screen: Screen,
     live: monitor::View,
     controls: controls::View,
+    robot: robots_screen::View,
     /// What the user asked amounts to be in; lost when the window closes.
     currency: Currency,
     /// When the first frame was drawn: without a reading, its age is counted from here.
@@ -342,17 +350,43 @@ impl App {
             let _ = self.requests.send(trade);
         }
         for action in std::mem::take(&mut self.view.controls.requests) {
-            if matches!(action, Action::Pause | Action::Resume) {
-                // Here and now, on the window's thread: see `controls::StopFlag`.
-                let pause = action == Action::Pause;
-                self.view.controls.pressed = Some(self.stop.press(pause, now_ms));
-                let _ = self.wake.send(());
-                ui.ctx().request_repaint();
-            } else {
-                // So does the worker.
-                let _ = self.actions.send(action);
+            match action {
+                Action::Pause | Action::Resume => {
+                    // Here and now, on the window's thread: see `controls::StopFlag`.
+                    let pause = action == Action::Pause;
+                    self.view.controls.pressed = Some(self.stop.press(pause, now_ms));
+                }
+                Action::PauseRobot(robot) => {
+                    self.tell(robot, action, robots::Command::Pause, now_ms);
+                }
+                Action::ResumeRobot(robot) => {
+                    self.tell(robot, action, robots::Command::Resume, now_ms);
+                }
+                Action::Reset(robot, start) => {
+                    self.tell(robot, action, robots::Command::Reset(start), now_ms);
+                }
+                _ => {
+                    // So does the worker.
+                    let _ = self.actions.send(action);
+                    continue;
+                }
             }
+            let _ = self.wake.send(());
+            ui.ctx().request_repaint();
         }
+    }
+
+    /// Writes `command` where the candle robot reads it: one short line, like a pause.
+    fn tell(&mut self, robot: &Robot, action: Action, command: robots::Command, now_ms: i64) {
+        let folder = self.paper.with_file_name("robots").join(robot.id);
+        let written = robots::ask(&folder, now_ms, command);
+        self.view.controls.written = Some(Outcome {
+            ok: written.is_ok(),
+            text: written.map_or_else(
+                |e| format!("{}: o pedido não foi salvo: {e}", robot.name),
+                |()| action.done(),
+            ),
+        });
     }
 }
 
@@ -440,13 +474,17 @@ fn draw(
     Panel::top("bar").frame(bar).show(ui, |ui| {
         let opened_ms = *view.opened_ms.get_or_insert(now_ms);
         let read_ms = snapshot.map_or(opened_ms, |s| s.read_ms);
-        top_bar(ui, snapshot, &mut view.currency, now_ms);
+        top_bar(ui, snapshot, view.screen, &mut view.currency, now_ms);
         stuck_line(ui, now_ms.saturating_sub(read_ms));
     });
     let body = Frame::new().fill(PANEL).inner_margin(Margin::same(20));
     CentralPanel::default()
         .frame(body)
         .show(ui, |ui| match view.screen {
+            Screen::Robots => robots_screen::screen(ui, snapshot, view, now_ms),
+            Screen::Robot(robot) => {
+                robots_screen::robot_screen(ui, robot, snapshot, view, now_ms);
+            }
             Screen::Health => {
                 ScrollArea::vertical()
                     .auto_shrink(false)
@@ -480,19 +518,28 @@ fn navigation(ui: &mut Ui, screen: &mut Screen) {
             .min_size(vec2(width, 36.0))
             .right_text("")
     };
-    for (target, label) in [
-        (Screen::Health, "Saúde"),
-        (Screen::Live, "Robô ao vivo"),
-        (Screen::Controls, "Controles"),
+    let robots = matches!(*screen, Screen::Robots | Screen::Robot(_) | Screen::Live);
+    for (target, label, here) in [
+        (Screen::Robots, "Robôs", robots),
+        (Screen::Health, "Saúde", *screen == Screen::Health),
+        (Screen::Controls, "Controles", *screen == Screen::Controls),
     ] {
-        if ui.add(item(label).selected(*screen == target)).clicked() {
+        if ui.add(item(label).selected(here)).clicked() {
             *screen = target;
         }
     }
 }
 
-fn top_bar(ui: &mut Ui, snapshot: Option<&Snapshot>, currency: &mut Currency, now_ms: i64) {
+fn top_bar(
+    ui: &mut Ui,
+    snapshot: Option<&Snapshot>,
+    screen: Screen,
+    currency: &mut Currency,
+    now_ms: i64,
+) {
     let run = snapshot.and_then(|s| s.run.as_ref());
+    // The state, the age and the exposure are of the run of new coins alone.
+    let every_robot = matches!(screen, Screen::Robots | Screen::Robot(_));
     ui.horizontal(|ui| {
         // Only paper runs exist; any other mode in a status file is shown as written.
         let mode = match run.map(|r| r.mode.as_str()) {
@@ -506,22 +553,28 @@ fn top_bar(ui: &mut Ui, snapshot: Option<&Snapshot>, currency: &mut Currency, no
             .show(ui, |ui| {
                 ui.label(RichText::new(mode).color(AMBER).strong().size(13.0));
             });
-        ui.add_space(14.0);
-        let (state, word) = snapshot.map_or((State::Unknown, "lendo…"), |s| {
-            health::run_state(s, now_ms)
-        });
-        ui.label(muted("Robô"));
-        state_icon(ui, state);
-        ui.label(RichText::new(word).color(color(state)).size(15.0));
-        if let Some(s) = snapshot {
+        if !every_robot {
             ui.add_space(14.0);
-            freshness(ui, s, now_ms);
+            let (state, word) = snapshot.map_or((State::Unknown, "lendo…"), |s| {
+                health::run_state(s, now_ms)
+            });
+            ui.label(muted("Moedas novas"));
+            state_icon(ui, state);
+            ui.label(RichText::new(word).color(color(state)).size(15.0));
+            if let Some(s) = snapshot {
+                ui.add_space(14.0);
+                freshness(ui, s, now_ms);
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let amounts = snapshot.and_then(|s| s.amounts.as_deref());
-            let usable = amounts.is_none_or(|a| a.rates == Rates::Ready);
+            // Candle robots are in USDT: their screens can always be.
+            let usable = every_robot || amounts.is_none_or(|a| a.rates == Rates::Ready);
             currency_selector(ui, currency, usable);
             ui.label(muted("Moeda"));
+            if every_robot {
+                return;
+            }
             ui.add_space(18.0);
             let now = snapshot
                 .and_then(|s| Some((s.ledger.as_deref()?, s.amounts.as_deref()?)))
@@ -769,7 +822,10 @@ mod tests {
     use health::tests::{NOW, broken, healthy};
 
     fn render(snapshot: Snapshot) -> Harness<'static> {
-        let mut view = View::default();
+        let mut view = View {
+            screen: Screen::Health,
+            ..View::default()
+        };
         let mut harness = Harness::builder()
             .with_size(vec2(1280.0, 800.0))
             .build_ui(move |ui| draw(ui, Some(&snapshot), &mut view, None, NOW));
@@ -1317,7 +1373,20 @@ mod tests {
     }
 
     /// The whole window, threads and all, over a scratch folder and `system`.
-    fn window(dir: &Path, system: Hung, screen: Screen) -> Harness<'static, (App, i64)> {
+    fn window<S: System + Clone + Send + 'static>(
+        dir: &Path,
+        system: S,
+        screen: Screen,
+    ) -> Harness<'static, (App, i64)> {
+        window_after(dir, system, screen, true)
+    }
+
+    fn window_after<S: System + Clone + Send + 'static>(
+        dir: &Path,
+        system: S,
+        screen: Screen,
+        read_first: bool,
+    ) -> Harness<'static, (App, i64)> {
         std::fs::create_dir_all(dir.join("repo/config")).unwrap();
         std::fs::write(
             dir.join("repo/config/alerts.toml"),
@@ -1332,7 +1401,7 @@ mod tests {
         let mut app = App::new(system, files, egui::Context::default());
         app.view.screen = screen;
         let started = Instant::now();
-        while !system.reads_too && app.latest.lock().unwrap().is_none() {
+        while read_first && app.latest.lock().unwrap().is_none() {
             assert!(started.elapsed() < Duration::from_secs(5), "no reading");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1344,6 +1413,301 @@ mod tests {
             );
         harness.run();
         harness
+    }
+
+    /// systemd with every unit loaded and running except `missing`, which is not installed.
+    #[derive(Clone, Copy)]
+    struct Units;
+
+    impl System for Units {
+        fn output(&self, program: &str, args: &[&OsStr], _: Duration) -> Result<String, String> {
+            if program == system::DF {
+                return Ok("Avail 1B-blocks\n5 9\n".into());
+            }
+            if args[1] != "show" {
+                return Ok(String::new());
+            }
+            Ok(units(&[]))
+        }
+    }
+
+    /// What `systemctl show` says: all loaded and running but `off`, which are stopped, and
+    /// the day-trade unit, which is not installed.
+    fn units(off: &[&str]) -> String {
+        let collector = [system::COLLECTOR_UNIT];
+        let robots = robots::ROBOTS.iter().map(|r| r.unit);
+        let block = |unit: &str| {
+            let state = if unit.contains("daytrade") {
+                "LoadState=not-found\nActiveState=inactive"
+            } else if off.contains(&unit) {
+                "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled"
+            } else {
+                "LoadState=loaded\nActiveState=active\nUnitFileState=enabled"
+            };
+            format!("Id={unit}\n{state}\n")
+        };
+        let all = collector.into_iter().chain(robots);
+        all.map(block).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The trend robot has run, the learner has not, the day trade is not installed.
+    fn with_robots(off: &[&str]) -> Snapshot {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("trend");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("status.json"), robots::tests::STATUS).unwrap();
+        let trades = [
+            robots::tests::trade_line(NOW - 3 * 86_400_000, "1.09", "0.11"),
+            robots::tests::trade_line(NOW - 86_400_000, "-0.50", "0.10"),
+        ];
+        std::fs::write(folder.join("trades.jsonl"), trades.join("\n")).unwrap();
+        let equity = format!(
+            "{{\"at_ms\":{},\"wallet_usdt\":\"1000.00\",\"held_usdt\":\"1000.00\"}}\n\
+             {{\"at_ms\":{},\"wallet_usdt\":\"1012.00\",\"held_usdt\":\"990.00\"}}\n",
+            NOW - 2 * 86_400_000,
+            NOW - 86_400_000,
+        );
+        std::fs::write(folder.join("equity.jsonl"), equity).unwrap();
+        let text = units(off);
+        let mut snapshot = healthy();
+        snapshot.robots = Arc::new(robots::Reading {
+            services: robots::ROBOTS
+                .each_ref()
+                .map(|r| system::service(Some(&text), r.unit)),
+            data: robots::ROBOTS
+                .each_ref()
+                .map(|r| robots::read(&dir.path().join(r.id))),
+            bnb: Some(600.0),
+        });
+        snapshot
+    }
+
+    fn robots_window(snapshot: Snapshot) -> Harness<'static, View> {
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 750.0))
+            .build_ui_state(
+                move |ui, view| draw(ui, Some(&snapshot), view, None, NOW),
+                View::default(),
+            );
+        harness.run();
+        harness
+    }
+
+    fn power<'a>(screen: &'a Harness<'_, View>, name: &'a str) -> egui_kittest::Node<'a> {
+        screen.get_by_role_and_label(egui::Role::CheckBox, name)
+    }
+
+    #[test]
+    fn the_first_screen_lists_every_robot_with_its_wallet_and_state() {
+        let trend = robots::ROBOTS[1].unit;
+        let screen = robots_window(with_robots(&[trend]));
+        let said = texts(&screen);
+        let has = |words: &str| said.iter().any(|t| t.contains(words));
+
+        assert_eq!(screen.state().screen, Screen::Robots);
+        for words in [
+            "Moedas novas",
+            "Tendência do Bitcoin",
+            "Todas as estratégias",
+            "Day trade",
+            "DINHEIRO FICTÍCIO",
+            "Total das carteiras",
+            "Resultado de hoje",
+            "Posições abertas",
+            "1012,40 USDT",
+            "Desligado",
+            "Ainda não começou",
+            "Em teste",
+            "Não instalado neste computador",
+            "Sem vantagem comprovada",
+        ] {
+            assert!(has(words), "{words}: {said:?}");
+        }
+        for words in ["paper", "bps", "service", "status.json", "cryptobot-robot"] {
+            assert!(!has(words), "{words}: {said:?}");
+        }
+        for name in ["Saúde", "Controles", "Robôs"] {
+            assert!(
+                screen.query_all_by_label_contains(name).count() > 0,
+                "{name}"
+            );
+        }
+        assert!(screen.query_by_label("Robô ao vivo").is_none());
+    }
+
+    #[test]
+    fn today_is_the_day_on_the_clock_and_a_share_is_of_what_was_paid() {
+        // The new coins' run stopped days ago: its last day is not today.
+        let ledger = audit::tests::fixture();
+        let prices = priced(&ledger);
+        let mut snapshot = live_snapshot(ledger, &prices);
+        snapshot.robots = with_robots(&[]).robots;
+        // An open position worth 150 that paid 100 and is 50 ahead.
+        let robots = Arc::make_mut(&mut snapshot.robots);
+        let status = robots.data[1].status.as_mut().unwrap();
+        let position = &mut status.positions[0];
+        position.value_usdt = robots::Usdt(150_000_000);
+        position.result_usdt = robots::Usdt(50_000_000);
+        position.fees_usdt = robots::Usdt(0);
+        let later = audit::tests::FIXTURE_DAY_START + 3 * 86_400_000;
+        let mut screen = Harness::builder()
+            .with_size(vec2(1280.0, 750.0))
+            .build_ui_state(
+                move |ui, view| draw(ui, Some(&snapshot), view, None, later),
+                View::default(),
+            );
+        screen.run();
+        assert!(screen.query_by_label("+3,43 USDT").is_none());
+
+        screen.get_by_label("Abrir Tendência do Bitcoin").click();
+        screen.run();
+        screen.get_by_label("+50,0%");
+    }
+
+    #[test]
+    fn a_switch_asks_before_turning_on_and_offers_pause_or_off() {
+        let trend = &robots::ROBOTS[1];
+        let learner = &robots::ROBOTS[2];
+        let mut screen = robots_window(with_robots(&[learner.unit]));
+
+        power(&screen, "Ligar Todas as estratégias").click();
+        screen.run();
+        screen.get_by_label("Confirmar").click();
+        screen.run();
+        assert_eq!(screen.state().controls.requests, [Action::On(learner)]);
+
+        for (button, asked) in [
+            ("Desligar o serviço", Action::Off(trend)),
+            (
+                "Pausar (não abre novas posições)",
+                Action::PauseRobot(trend),
+            ),
+        ] {
+            let mut screen = robots_window(with_robots(&[]));
+            power(&screen, "Ligar Tendência do Bitcoin").click();
+            screen.run();
+            assert!(screen.query_by_label("Pausar compras agora").is_none());
+            screen.get_by_label(button).click();
+            screen.run();
+            assert_eq!(screen.state().controls.requests, [asked]);
+        }
+
+        // New coins pause by the stop flag, as everywhere else.
+        let mut screen = robots_window(with_robots(&[]));
+        power(&screen, "Ligar Moedas novas").click();
+        screen.run();
+        screen
+            .get_by_label("Pausar (não abre novas posições)")
+            .click();
+        screen.run();
+        assert_eq!(screen.state().controls.requests, [Action::Pause]);
+    }
+
+    #[test]
+    fn a_robot_that_is_not_installed_cannot_be_turned_on() {
+        let mut screen = robots_window(with_robots(&[]));
+
+        power(&screen, "Ligar Day trade").click();
+        screen.run();
+
+        assert_eq!(screen.state().controls.confirm, None);
+        assert!(
+            power(&screen, "Ligar Day trade")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn a_candle_robots_card_opens_its_summary_trades_and_settings() {
+        let trend = &robots::ROBOTS[1];
+        let mut screen = robots_window(with_robots(&[]));
+
+        screen.get_by_label("Abrir Tendência do Bitcoin").click();
+        screen.run();
+        assert_eq!(screen.state().screen, Screen::Robot(trend));
+        screen.get_by_label("Carteira contra só segurar (USDT)");
+        screen.get_by_label("Posições abertas (1)");
+        screen.get_by_label("BTC");
+
+        screen.get_by_label("Trades").click();
+        screen.run();
+        for name in [
+            "Moeda",
+            "Lado",
+            "Entrada",
+            "Duração",
+            "Valor",
+            "Preço de entrada",
+            "Preço de saída",
+            "Taxas",
+            "Resultado",
+            "%",
+            "Motivo da saída",
+            "Média por trade",
+            "Trades feitos",
+            "Taxas / ganho bruto",
+            "Ganho médio / perda média",
+            "Maior série de perdas",
+            "Sem os 5 melhores",
+        ] {
+            assert!(screen.query_all_by_label(name).count() > 0, "{name}");
+        }
+        screen
+            .get_all_by_label_contains("Ver detalhes do trade ETH")
+            .next()
+            .unwrap()
+            .click();
+        screen.run();
+        screen.get_by_label("Motivo da entrada");
+        screen.get_by_label("Fechar").click();
+        screen.run();
+        assert!(screen.query_by_label("Fechar").is_none());
+
+        screen.get_by_label("Ajustes").click();
+        screen.run();
+        screen.get_by_label("Zerar e recomeçar").click();
+        screen.run();
+        // Asks first, with the value it starts again from.
+        screen.get_by_label_contains("recomeça com 1000,00 USDT");
+        screen.get_by_label("Cancelar").click();
+        screen.run();
+        assert_eq!(screen.state().controls.requests, []);
+        screen
+            .get_by_label("Pausar (não abre novas posições)")
+            .click();
+        screen.run();
+        assert_eq!(
+            screen.state().controls.requests,
+            [Action::PauseRobot(trend)]
+        );
+
+        screen.get_by_label("‹ Robôs").click();
+        screen.run();
+        screen.get_by_label("Abrir Moedas novas").click();
+        screen.run();
+        assert_eq!(screen.state().screen, Screen::Live);
+    }
+
+    #[test]
+    fn what_is_asked_of_a_candle_robot_is_written_in_its_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let trend = &robots::ROBOTS[1];
+        let mut window = window(dir.path(), Units, Screen::Robot(trend));
+        click(&mut window, "Ajustes");
+
+        click(&mut window, "Pausar (não abre novas posições)");
+
+        let file = dir.path().join("data/robots/trend/control.jsonl");
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains(r#""action":"pause""#), "{written}");
+        window.get_by_label("Tendência do Bitcoin: pausa pedida ao robô.");
+        click(&mut window, "Zerar e recomeçar");
+        click(&mut window, "Confirmar");
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains(r#""start_usdt":"1000.00""#), "{written}");
+        // The new coins' run is not touched.
+        assert!(!dir.path().join("data/paper/control.jsonl").exists());
     }
 
     fn click(window: &mut Harness<'_, (App, i64)>, label: &str) {
@@ -1392,7 +1756,8 @@ mod tests {
     fn a_reader_that_hangs_leaves_the_pause_button_and_says_so() {
         let dir = tempfile::TempDir::new().unwrap();
         for screen in [Screen::Controls, Screen::Live] {
-            let mut window = window(dir.path(), Hung { reads_too: true }, screen);
+            let hung = Hung { reads_too: true };
+            let mut window = window_after(dir.path(), hung, screen, false);
             assert!(window.query_by_label_contains("A leitura travou").is_none());
             window.state_mut().1 += STUCK_MS + 1_000;
             window.run();
@@ -1472,14 +1837,15 @@ mod tests {
                     return Err("janela de teste: nenhum comando é executado".into());
                 }
                 let since = SystemClock.now_ms() / 1000 - 3 * 3600;
-                let units = [system::PAPER_UNIT, system::COLLECTOR_UNIT];
+                let robots = robots::ROBOTS.iter().map(|r| r.unit);
+                let units = [system::COLLECTOR_UNIT].into_iter().chain(robots);
                 let block = |unit| {
                     format!(
                         "Id={unit}\nLoadState=loaded\nActiveState=active\nSubState=running\n\
                          UnitFileState=enabled\nActiveEnterTimestamp=@{since}\n"
                     )
                 };
-                Ok(units.map(block).join("\n"))
+                Ok(units.map(block).collect::<Vec<_>>().join("\n"))
             }
         }
 
