@@ -2,6 +2,7 @@ mod dataset;
 #[cfg(feature = "live")]
 mod live_cmd;
 mod paper;
+mod real_check;
 mod replay;
 mod report;
 #[cfg(feature = "live")]
@@ -67,6 +68,9 @@ enum Command {
     Resume(paper::ControlArgs),
     /// Replay a finished paper run's span and report how its decisions and fills differ
     PaperCompare(paper::CompareArgs),
+    /// What each approved order of a paper run would have delivered on the real network
+    /// (simulated on public nodes; nothing is sent)
+    RealCheck(real_check::RealCheckArgs),
     /// The bot's own encrypted wallet: create it, show its address, verify it
     #[cfg(feature = "live")]
     Wallet {
@@ -410,6 +414,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Stop(args) => paper::stop(args)?,
         Command::Resume(args) => paper::resume(args)?,
         Command::PaperCompare(args) => paper::compare(args)?,
+        Command::RealCheck(args) => real_check::run(args, spawn_shutdown_flag()).await?,
         #[cfg(feature = "live")]
         Command::Wallet { action } => wallet::run(action)?,
         #[cfg(feature = "live")]

@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 use bot_core::{
     Context, ContextConfig, Cursor, Event, EventFeed, FeedError, OrderIntent, PairEventKind,
@@ -17,7 +18,9 @@ use serde_json::json;
 use sim::{Approver, Report, RiskApprover, SimConfig};
 
 use crate::alerts::{AlertKind, Alerter};
-use crate::audit::{AuditLog, SharedAudit, cursor_json, fill_json, intent_json, risk_json};
+use crate::audit::{
+    AuditLog, SharedAudit, cursor_json, fill_json, intent_json, risk_json, side_name,
+};
 use crate::kill_switch::KillSwitch;
 use crate::live_feed::{Clock, Health};
 
@@ -429,6 +432,16 @@ impl Strategy for Observed<'_> {
         if self.audit.borrow().failure().is_some() {
             return Vec::new();
         }
-        self.inner.on_event(ctx, book, event)
+        let asked = Instant::now();
+        let intents = self.inner.on_event(ctx, book, event);
+        let think_us = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX);
+        for intent in &intents {
+            self.audit.borrow_mut().record(
+                "timing",
+                json!({"cursor": cursor_json(ctx.cursor()), "pair": intent.pair,
+                    "side": side_name(intent.side), "think_us": think_us}),
+            );
+        }
+        intents
     }
 }

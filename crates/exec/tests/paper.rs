@@ -146,6 +146,72 @@ fn audit_log_records_every_decision_fill_and_the_real_reserves_after_it() {
     assert!(out.join("status.json").is_file());
 }
 
+/// Takes about `THINK_MS` of real time on the events it returns orders for.
+struct Slow(Scripted);
+
+const THINK_MS: u64 = 5;
+
+impl Strategy for Slow {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn version(&self) -> &str {
+        self.0.version()
+    }
+
+    fn on_event(&mut self, ctx: &Context, book: &PositionBook, event: &Event) -> Vec<OrderIntent> {
+        let intents = self.0.on_event(ctx, book, event);
+        if !intents.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(THINK_MS));
+        }
+        intents
+    }
+}
+
+#[test]
+fn each_order_has_the_strategys_thinking_time_before_its_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    write_store(&dir.path().join("data"));
+    let out = dir.path().join("out");
+
+    let report = paper_run(
+        &dir.path().join("data"),
+        &out,
+        &dir.path().join("ctl"),
+        &mut Slow(Scripted::new(None)),
+        &alerter(),
+    );
+
+    let lines = audit_lines(&out);
+    let timed: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i]["kind"] == "timing")
+        .collect();
+    assert_eq!(timed.len(), report.decisions.len());
+    for (&i, decision) in timed.iter().zip(&report.decisions) {
+        let line = &lines[i];
+        assert_eq!(line["mode"], "paper");
+        assert_eq!(
+            line["cursor"]["available_at_ms"],
+            decision.cursor.available_at_ms
+        );
+        assert_eq!(line["cursor"]["seq"], decision.cursor.seq);
+        assert_eq!(line["pair"], decision.intent.pair.as_str());
+        let side = match decision.intent.side {
+            bot_core::Side::Buy => "buy",
+            bot_core::Side::Sell => "sell",
+        };
+        assert_eq!(line["side"], side);
+        assert!(line["think_us"].as_u64().unwrap() >= THINK_MS * 1000);
+        assert!(
+            lines[i + 1..].iter().any(|l| l["kind"] == "decision"
+                && l["cursor"] == line["cursor"]
+                && l["intent"]["pair"] == line["pair"]),
+            "no decision after the timing line {line}"
+        );
+    }
+}
+
 #[test]
 fn paper_session_compares_with_a_replay_of_its_span() {
     let dir = tempfile::tempdir().unwrap();

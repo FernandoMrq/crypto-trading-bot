@@ -1,0 +1,20 @@
+# systemd USER unit for `cryptobot real-check`: for each approved order of the short-lag paper
+# run it asks the public nodes what the order would deliver, and appends one line to
+# paper-real/real.jsonl. It only reads (eth_call, eth_blockNumber, eth_simulateV1): it holds
+# no key and sends nothing. Installed and started with cryptobot-paper-real.service, which
+# has the instructions.
+# Follow it:  journalctl --user -u cryptobot-real-check -f
+[Unit]
+Description=cryptobot real check of the short-lag paper run (read-only)
+After=cryptobot-paper-real.service
+PartOf=cryptobot-paper-real.service
+
+[Service]
+ExecStart=%h/.local/share/cryptobot/paper-real/cryptobot real-check --run-dir %h/.local/share/cryptobot/paper-real --rpc-config %h/.local/share/cryptobot/rpc.toml --config-dir %h/.local/share/cryptobot/paper-config
+Nice=10
+# Node replies have no size limit; the trial used 8.5 MB.
+MemoryMax=256M
+Restart=on-failure
+RestartSec=30
+KillSignal=SIGTERM
+TimeoutStopSec=60

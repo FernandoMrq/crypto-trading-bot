@@ -1,0 +1,51 @@
+# systemd USER unit for a second paper run with a short lag, beside `cryptobot-paper`, whose
+# orders `cryptobot-real-check` can still try on the real network (simulated, nothing is sent).
+# It writes only under ~/.local/share/cryptobot/paper-real, outside paper/, so the run being
+# measured and `cryptobot status` are not affected. It does share the kill switch.
+#
+# Install (does not need root), from the repository root, after the collector and paper units:
+#   D=~/.local/share/cryptobot
+#   mkdir -p $D/paper-real
+#   cargo build --release -p cryptobot
+#   install -m 755 target/release/cryptobot $D/paper-real/cryptobot
+#   cp deploy/cryptobot-paper-real.service deploy/cryptobot-real-check.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cryptobot-paper-real     (starts the check too)
+# It has its own copy of the binary, so installing it changes nothing for the running units.
+#
+# --lag-secs: an order expires 30 s after its decision, so a run can only try its orders on
+# the network if it decides soon. ROWS STORED LATER THAN THE LAG ARE NEVER DELIVERED, not
+# even late. Measured on 23 h of this store (2026-12-22/23):
+#   lag     pair events lost   pairs lost   1m bars lost   decision to end of check (worst)
+#   10 s    6.2%               6.0%         91%            13.6 s
+#   15 s    4.7%               4.7%         85%            18.6 s
+#   20 s    3.6%               3.7%         75%            23.6 s
+#   25 s    2.7%               2.8%         66%            28.6 s (1.4 s before expiry)
+# The times are from 15 real orders of a trial at --lag-secs 20 --poll-secs 1.
+# A live bot with this collector would lose those rows too. Because most 1m bars are lost,
+# the model's market features are usually missing here (it scores them as missing), so this
+# run can DECIDE differently from cryptobot-paper, not only fill differently.
+# The lost rows matter: in that trial two pools were emptied, the rows arrived 32 s later,
+# and this run kept both positions as if nothing had happened (it "sold" one at a profit
+# that real-check showed to be a total loss).
+# The smallest lag that delivered every row was 169 s: every order would be expired.
+#
+# No --from: a restart starts at the present and forgets its open positions.
+[Unit]
+Description=cryptobot paper run with a short lag (simulated fills, checked on the network)
+After=cryptobot-collect.service
+Wants=cryptobot-real-check.service
+
+[Service]
+# A wrong boot clock stamps the run with the wrong time: wait up to 5 minutes for NTP, then start anyway.
+ExecStartPre=/bin/sh -c 'timeout 300 sh -c "until timedatectl show -p NTPSynchronized --value | grep -qx yes; do sleep 5; done" || echo "clock not synchronized after 5 minutes, starting anyway"'
+TimeoutStartSec=360
+ExecStart=%h/.local/share/cryptobot/paper-real/cryptobot paper --strategy model_signal --model-dir %h/.local/share/cryptobot/models/2dc19c2f79b9-fold_3 --config-dir %h/.local/share/cryptobot/paper-config --data-dir %h/.local/share/cryptobot --out %h/.local/share/cryptobot/paper-real --lag-secs 20 --poll-secs 1
+Restart=on-failure
+RestartSec=60
+Nice=10
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

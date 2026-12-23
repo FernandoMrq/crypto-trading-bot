@@ -1,8 +1,9 @@
 //! Append-only audit log of a paper session: one JSON object per line, written and
 //! flushed as it happens, in a folder of its own (never in the store).
 //!
-//! Every record carries `mode` and `kind`. Kinds: `run_start`, `decision` (the intent with
-//! the risk decision and every compared value), `fill` (the simulated fill or rejection),
+//! Every record carries `mode` and `kind`. Kinds: `run_start`, `timing` (how long the
+//! strategy call that produced the next order took, in real time; nothing in the run reads
+//! it), `decision` (the intent with the risk decision and every compared value), `fill` (the simulated fill or rejection),
 //! `reserves` (the pair's real reserves after a fill, for later error measurement),
 //! `kill_switch`, `run_end`.
 
@@ -67,9 +68,16 @@ impl AuditLog {
     }
 }
 
+pub(crate) fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    }
+}
+
 pub(crate) fn intent_json(i: &OrderIntent) -> Value {
     json!({
-        "side": match i.side { Side::Buy => "buy", Side::Sell => "sell" },
+        "side": side_name(i.side),
         "pair": i.pair, "token": i.token, "reason": i.reason,
         "strategy": i.strategy, "strategy_version": i.strategy_version,
         "config_hash": i.config_hash,

@@ -81,6 +81,27 @@ value that differs from `config/`: `latency_blocks = 40`.
 - `paper-compare` needs the same `--config-dir` and `--model-dir` as the service.
 - It cannot show how the token's operator would react to a real buy.
 
+## Real check
+
+What each order would have delivered on the network, beside what the paper fill assumed. Nothing
+is sent and no key is used.
+
+- `deploy/cryptobot-paper-real.service` (a second paper run with a short lag, folder
+  `<data-dir>/paper-real`) and `deploy/cryptobot-real-check.service` (the check). The first one's
+  header has the install steps and what the short lag loses; installing does not touch the running
+  units.
+- By hand, on any running paper folder: `cryptobot real-check --run-dir <folder>`, with
+  `--rpc-config` and `--config-dir` as needed. Only orders written after it starts are checked.
+  On `cryptobot-paper` (90 s behind) every order comes out `expired`.
+- Follow: `journalctl --user -u cryptobot-real-check -f`. Results:
+  `<folder>/real.jsonl`, one line per order:
+  `{"kind":"real_order","side":"buy|sell","pair":"0x…","token":"0x…","decision":{"available_at_ms":N,"seq":N},"seen_ms":N,"done_ms":N,"delay_ms":N,"quote_ms":N|null,"simulate_ms":N|null,"block":N|null,"outcome":"filled|failed_slippage|expired|unsellable|rugged|unavailable","amount_in":"…","amount_out":"…","gas_wei":"…","tax_bps":N|null,"detail":null|"…"}`
+- `unavailable` is not a result: a node failed, or a sell's buy was never `filled` by the check.
+- The settlement rule, what is measured and what is assumed are at the top of
+  `crates/bot/src/real_check.rs`. Compare with the paper fill of the same `decision` cursor, pair
+  and side in the same folder's `audit.jsonl`.
+- A restart repeats no order; checked holdings are read back from `real.jsonl`.
+
 ## Desktop app
 
 `cargo run --release -p app` (binary `cryptobot-app`). Besides showing health and the current run,

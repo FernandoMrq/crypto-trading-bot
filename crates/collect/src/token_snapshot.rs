@@ -333,11 +333,24 @@ fn delayed_calls(result: &Value) -> Option<(Vec<SimCall>, Vec<SimCall>)> {
     Some((block_calls(&blocks[0], 2)?, block_calls(&blocks[1], 3)?))
 }
 
-fn sim_timestamp(result: &Value) -> Option<u64> {
+/// Timestamp (seconds) of the first simulated block.
+pub fn sim_timestamp(result: &Value) -> Option<u64> {
     parse_quantity(&result.as_array()?.first()?["timestamp"])
 }
 
-enum Round1 {
+/// Gas the simulation reports for one call of one of its blocks.
+pub fn sim_gas(result: &Value, block: usize, call: usize) -> Option<u64> {
+    parse_quantity(&result[block]["calls"][call]["gasUsed"])
+}
+
+/// The two reserves of a `getReserves` return, `token0`'s first.
+pub fn read_reserves(ret: &Value) -> Option<([u8; 32], [u8; 32])> {
+    let b = ret_bytes(ret)?;
+    word(&b, 0).zip(word(&b, 1))
+}
+
+/// What the answer to [`sim_buy_params`] says.
+pub enum Round1 {
     Bought {
         expected: [u8; 32],
         received: [u8; 32],
@@ -347,7 +360,7 @@ enum Round1 {
     Malformed,
 }
 
-fn round1(result: &Value) -> Round1 {
+pub fn round1(result: &Value) -> Round1 {
     let Some((sim_block, c)) = sim_calls(result, 3) else {
         return Round1::Malformed;
     };
@@ -467,35 +480,64 @@ fn apply_delayed_sell(doc: &SnapshotDoc, v: &mut Verdict) {
     let Some(ex) = doc.last("sim_delayed_sell") else {
         return;
     };
-    let Some((setup, sell)) = ex.result.as_ref().and_then(delayed_calls) else {
-        v.detail = "delayed sell unsupported".into();
-        return;
+    match ex
+        .result
+        .as_ref()
+        .map_or(DelayedSell::Unsupported, read_delayed_sell)
+    {
+        DelayedSell::Unsupported => v.detail = "delayed sell unsupported".into(),
+        DelayedSell::Reverted => {
+            v.sellable = Sellable::No;
+            v.detail = "delayed sell reverted".into();
+        }
+        DelayedSell::NoProceeds => {
+            v.sellable = Sellable::No;
+            v.sell_tax_bps = Some(10_000);
+            v.detail = "delayed sell returned no BNB".into();
+        }
+        DelayedSell::Sold { tax_bps } => {
+            if let Some(tax) = tax_bps {
+                v.sell_tax_bps = Some(v.sell_tax_bps.map_or(tax, |cur| cur.max(tax)));
+            }
+        }
+    }
+}
+
+/// What the answer to [`sim_delayed_sell_params`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayedSell {
+    /// The node did not run the two blocks as asked: nothing is known.
+    Unsupported,
+    Reverted,
+    NoProceeds,
+    /// `tax_bps` is `None` when the sell could not be quoted on the same state.
+    Sold {
+        tax_bps: Option<u32>,
+    },
+}
+
+pub fn read_delayed_sell(result: &Value) -> DelayedSell {
+    let Some((setup, sell)) = delayed_calls(result) else {
+        return DelayedSell::Unsupported;
     };
     if !setup[0].ok {
-        v.detail = "delayed sell unsupported".into();
-        return;
+        return DelayedSell::Unsupported;
     }
     if !setup[1].ok || !sell[1].ok {
-        v.sellable = Sellable::No;
-        v.detail = "delayed sell reverted".into();
-        return;
+        return DelayedSell::Reverted;
     }
     let Some(actual) = decode_uint(&sell[2].ret) else {
-        v.detail = "delayed sell unsupported".into();
-        return;
+        return DelayedSell::Unsupported;
     };
     if actual.iter().all(|&b| b == 0) {
-        v.sellable = Sellable::No;
-        v.sell_tax_bps = Some(10_000);
-        v.detail = "delayed sell returned no BNB".into();
-        return;
+        return DelayedSell::NoProceeds;
     }
     let quoted = sell[0]
         .ok
         .then(|| decode_last_amount(&sell[0].ret))
         .flatten();
-    if let Some(tax) = quoted.as_ref().and_then(|q| loss_bps(q, &actual)) {
-        v.sell_tax_bps = Some(v.sell_tax_bps.map_or(tax, |cur| cur.max(tax)));
+    DelayedSell::Sold {
+        tax_bps: quoted.as_ref().and_then(|q| loss_bps(q, &actual)),
     }
 }
 
@@ -757,7 +799,8 @@ fn wall_clock_us() -> i64 {
         .map_or(0, |d| d.as_micros() as i64)
 }
 
-fn is_revert(msg: &str) -> bool {
+/// A node error that is the chain's answer (the call reverted), not a failure of the node.
+pub fn is_revert(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     ["revert", "invalid opcode", "out of gas"]
         .iter()
@@ -973,12 +1016,7 @@ impl<'a, H: HttpPost> Snapshotter<'a, H> {
             .collect::<Vec<_>>()
         {
             let url = self.caps[idx].url.clone();
-            let calls = [
-                quote_buy(token, spend),
-                buy(token, spend),
-                balance_of(token, FAKE_TRADER),
-            ];
-            let params = sim_params(&calls, "latest", spend);
+            let params = sim_buy_params(token, spend, "latest");
             let Some(r1) = self.simulate(&url, "sim_buy", params, out).await else {
                 continue;
             };
@@ -1055,21 +1093,8 @@ impl<'a, H: HttpPost> Snapshotter<'a, H> {
             });
             return;
         };
-        let approve = call(
-            token,
-            call_data(
-                SEL_APPROVE,
-                &[Arg::Word(addr_word(ROUTER)), Arg::Word(received)],
-            ),
-        );
-        let setup = [buy(token, spend), approve];
-        let sell_calls = [
-            quote_sell(token, received),
-            sell(token, received),
-            balance_of(WBNB, FAKE_TRADER),
-        ];
         let time = ts.saturating_add(self.cfg.delayed_sell_delay_s);
-        let params = sim_params_delayed(&setup, &sell_calls, tag, spend, time);
+        let params = sim_delayed_sell_params(token, received, spend, tag, time);
         self.simulate(url, "sim_delayed_sell", params, out).await;
     }
 
@@ -1204,7 +1229,8 @@ fn balance_of(token: &str, holder: &str) -> Value {
 
 const DEADLINE: u128 = u64::MAX as u128;
 
-fn quote_buy(token: &str, spend: u128) -> Value {
+/// The router quote of a buy of `spend` wei, as an `eth_call` object.
+pub fn quote_buy(token: &str, spend: u128) -> Value {
     call(
         ROUTER,
         call_data(
@@ -1231,7 +1257,8 @@ fn buy(token: &str, spend: u128) -> Value {
     c
 }
 
-fn quote_sell(token: &str, amount: [u8; 32]) -> Value {
+/// The router quote of a sell of `amount` tokens, as an `eth_call` object.
+pub fn quote_sell(token: &str, amount: [u8; 32]) -> Value {
     call(
         ROUTER,
         call_data(
@@ -1278,6 +1305,43 @@ fn sim_params_delayed(setup: &[Value], sell: &[Value], tag: &str, spend: u128, t
             {"blockOverrides": {"time": format!("{time:#x}")}, "calls": sell},
         ]
     }, tag])
+}
+
+/// `eth_simulateV1` parameters of a buy of `spend` wei of `token` by a funded fake account
+/// on the state of `tag`: `[quote, buy, balance]`, read by [`round1`].
+pub fn sim_buy_params(token: &str, spend: u128, tag: &str) -> Value {
+    let calls = [
+        quote_buy(token, spend),
+        buy(token, spend),
+        balance_of(token, FAKE_TRADER),
+    ];
+    sim_params(&calls, tag, spend)
+}
+
+/// A buy of `spend` wei and, one simulated block later with its timestamp at `time`, the
+/// sell of the `received` tokens: a token that only refuses a sell right after its buy
+/// (cooldown) is not mistaken for one that never lets go. Read by [`read_delayed_sell`].
+pub fn sim_delayed_sell_params(
+    token: &str,
+    received: [u8; 32],
+    spend: u128,
+    tag: &str,
+    time: u64,
+) -> Value {
+    let approve = call(
+        token,
+        call_data(
+            SEL_APPROVE,
+            &[Arg::Word(addr_word(ROUTER)), Arg::Word(received)],
+        ),
+    );
+    let setup = [buy(token, spend), approve];
+    let sell_calls = [
+        quote_sell(token, received),
+        sell(token, received),
+        balance_of(WBNB, FAKE_TRADER),
+    ];
+    sim_params_delayed(&setup, &sell_calls, tag, spend, time)
 }
 
 // ---------------------------------------------------------------- run loop

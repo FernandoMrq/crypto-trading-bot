@@ -27,7 +27,7 @@ serde_json = "1.0.154"
 sim = { path = "../sim" }
 store = { version = "0.1.0", path = "../store" }
 strategies = { path = "../strategies" }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 toml = "1.2.3"
 tracing-subscriber = "0.3.23"
 
