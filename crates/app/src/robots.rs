@@ -168,6 +168,9 @@ pub struct Position {
     pub entry_ms: i64,
     pub price: Figure,
     pub value_usdt: Usdt,
+    /// Everything bought for the open position, including the part already sold.
+    #[serde(default)]
+    pub bought_usdt: Usdt,
     pub fees_usdt: Usdt,
     pub result_usdt: Usdt,
     pub reason: Text,
@@ -412,7 +415,7 @@ pub mod tests {
         "cash_usdt":"400.00","start_usdt":"1000.00","started_ms":1795000000000,
         "positions":[{"symbol":"BTCUSDT","side":"long","qty":"0.0011",
         "entry_price":"91000.1","entry_ms":1797900000000,"price":"92100.0",
-        "value_usdt":"101.31","fees_usdt":"0.16","result_usdt":"1.05",
+        "value_usdt":"101.31","bought_usdt":"100.10","fees_usdt":"0.16","result_usdt":"1.05",
         "reason":"subiu em 3 de 3 prazos"}]}"#;
 
     pub fn trade_line(closed_ms: i64, result: &str, fees: &str) -> String {

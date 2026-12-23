@@ -113,6 +113,7 @@ async fn a_late_start_fills_with_fees_and_never_decides_a_candle_twice() {
     let position = &first["positions"][0];
     assert_eq!(position["qty"], "0.01997602");
     assert_eq!(position["value_usdt"], "998.801");
+    assert_eq!(position["bought_usdt"], "999.000761");
     assert_eq!(position["fees_usdt"], "0.999001");
     assert_eq!(position["result_usdt"], "-1.198762");
     assert_eq!(

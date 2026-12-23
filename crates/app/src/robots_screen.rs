@@ -638,6 +638,17 @@ fn date(ms: i64) -> String {
 }
 
 /// A result with its triangle, as the other lists have it.
+/// Result of an open position against everything bought for it. A status written before
+/// `bought_usdt` existed falls back to the value now less what it gained and the fees.
+pub(crate) fn position_share(p: &robots::Position) -> String {
+    let paid = if p.bought_usdt.0 > 0 {
+        i128::from(p.bought_usdt.0)
+    } else {
+        i128::from(p.value_usdt.0) - i128::from(p.result_usdt.0) - i128::from(p.fees_usdt.0)
+    };
+    percent(p.result_usdt.0.into(), paid)
+}
+
 fn gain(ui: &mut Ui, shown: Shown, amount: Usdt) {
     value(ui, shown.result(amount.0));
     direction(ui, shown.money(amount.0).units(shown.currency));
@@ -697,10 +708,7 @@ fn positions(ui: &mut Ui, data: &Data, shown: Shown) {
             return;
         };
         cell(ui, result, true, |ui| gain(ui, shown, p.result_usdt));
-        // Of what was paid: the value now, less what it gained and the fees.
-        let paid =
-            i128::from(p.value_usdt.0) - i128::from(p.result_usdt.0) - i128::from(p.fees_usdt.0);
-        let part = percent(p.result_usdt.0.into(), paid);
+        let part = position_share(p);
         text_cell(ui, share, true, part);
         cell(ui, reason, false, |ui| {
             let said = ui.label(RichText::new(&p.reason.0).color(TEXT).size(13.0));

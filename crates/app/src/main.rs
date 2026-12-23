@@ -1547,6 +1547,7 @@ mod tests {
         let status = robots.data[1].status.as_mut().unwrap();
         let position = &mut status.positions[0];
         position.value_usdt = robots::Usdt(150_000_000);
+        position.bought_usdt = robots::Usdt(100_000_000);
         position.result_usdt = robots::Usdt(50_000_000);
         position.fees_usdt = robots::Usdt(0);
         let later = audit::tests::FIXTURE_DAY_START + 3 * 86_400_000;
@@ -1562,6 +1563,33 @@ mod tests {
         screen.get_by_label("Abrir Tendência do Bitcoin").click();
         screen.run();
         screen.get_by_label("+50,0%");
+    }
+
+    #[test]
+    fn a_positions_share_is_of_everything_bought_after_a_partial_sale() {
+        let mut snapshot = with_robots(&[]);
+        let robots = Arc::make_mut(&mut snapshot.robots);
+        let status = robots.data[1].status.as_mut().unwrap();
+        let position = &mut status.positions[0];
+        position.bought_usdt = robots::Usdt(100_000_000);
+        position.value_usdt = robots::Usdt(60_000_000);
+        position.result_usdt = robots::Usdt(10_000_000);
+        position.fees_usdt = robots::Usdt(0);
+        let mut screen = robots_window(snapshot);
+        screen.get_by_label("Abrir Tendência do Bitcoin").click();
+        screen.run();
+        // The old value-less-result base would say +20,0%.
+        screen.get_by_label("+10,0%");
+    }
+
+    #[test]
+    fn a_status_without_bought_usdt_keeps_the_old_share() {
+        let p = robots::Position {
+            value_usdt: robots::Usdt(150_000_000),
+            result_usdt: robots::Usdt(50_000_000),
+            ..Default::default()
+        };
+        assert_eq!(robots_screen::position_share(&p), "+50,0%");
     }
 
     #[test]
