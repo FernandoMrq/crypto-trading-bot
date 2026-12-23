@@ -1,0 +1,32 @@
+# systemd USER unit for one candle robot on paper money (`cryptobot robot <id>`); the text
+# after the @ is the id, and `trend` (Tendência do Bitcoin) is the only one. It reads public
+# Binance data, holds no key and sends no order. It writes <data-dir>/robots/<id>/.
+#
+# Install (does not need root):
+#   mkdir -p ~/.local/share/cryptobot/robot-bin ~/.config/systemd/user
+#   cp target/release/cryptobot ~/.local/share/cryptobot/robot-bin/
+#   cp deploy/cryptobot-robot@.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cryptobot-robot@trend
+# Keep it running without a login session:
+#   loginctl enable-linger "$USER"
+# Follow it:  journalctl --user -u cryptobot-robot@trend -f
+[Unit]
+Description=cryptobot candle robot %i (paper money)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# A wrong boot clock would decide on the wrong candle: wait up to 5 minutes for NTP, then start anyway.
+ExecStartPre=/bin/sh -c 'timeout 300 sh -c "until timedatectl show -p NTPSynchronized --value | grep -qx yes; do sleep 5; done" || echo "clock not synchronized after 5 minutes, starting anyway"'
+TimeoutStartSec=360
+ExecStart=%h/.local/share/cryptobot/robot-bin/cryptobot robot %i --data-dir %h/.local/share/cryptobot
+Nice=10
+MemoryMax=128M
+Restart=on-failure
+RestartSec=60
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

@@ -4,6 +4,7 @@
 //! strategy can see nothing but the `Context` and `PositionBook` it is handed. Parsing
 //! of `config/strategies.toml` lives in the composition root.
 
+mod btc_trend;
 pub mod exits;
 mod kline_momentum;
 mod new_pair;
@@ -16,6 +17,7 @@ use bot_core::{
 };
 use sha2::{Digest, Sha256};
 
+pub use btc_trend::{HORIZONS, MIN_CLOSES, Trend, btc_trend};
 pub use exits::{ExitConfig, ExitInput, ExitReason};
 pub use kline_momentum::{KlineMomentum, KlineMomentumConfig};
 pub use new_pair::{Filters, NewPair, NewPairConfig};

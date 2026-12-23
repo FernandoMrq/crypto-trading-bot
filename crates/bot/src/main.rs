@@ -5,6 +5,7 @@ mod paper;
 mod real_check;
 mod replay;
 mod report;
+mod robot;
 #[cfg(feature = "live")]
 mod wallet;
 
@@ -48,6 +49,8 @@ enum Command {
     },
     /// Replay stored data through a baseline strategy and write a run report
     Replay(replay::ReplayArgs),
+    /// Run one paper-money robot on public Binance data: no key, no order
+    Robot(robot::RobotArgs),
     /// Model inputs computed from the replay context
     Features {
         #[command(subcommand)]
@@ -415,6 +418,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Command::Resume(args) => paper::resume(args)?,
         Command::PaperCompare(args) => paper::compare(args)?,
         Command::RealCheck(args) => real_check::run(args, spawn_shutdown_flag()).await?,
+        Command::Robot(args) => robot::run(args, wait_for_shutdown()).await?,
         #[cfg(feature = "live")]
         Command::Wallet { action } => wallet::run(action)?,
         #[cfg(feature = "live")]

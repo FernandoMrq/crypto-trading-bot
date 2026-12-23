@@ -102,6 +102,42 @@ is sent and no key is used.
   and side in the same folder's `audit.jsonl`.
 - A restart repeats no order; checked holdings are read back from `real.jsonl`.
 
+## Candle robot (Tendência do Bitcoin)
+
+`cryptobot robot trend` holds part of a paper wallet in BTC and the rest in USDT, by the slow
+trend rule (`btc_trend`): once a day, after the UTC daily candle closes. It reads public Binance
+data, holds no key and sends no order. The rule is **in test**, not proven. Fills: buy at the best
+ask, sell at the best bid, fee 0.10%; differences under 5 USDT are skipped.
+
+Install (the header of `deploy/cryptobot-robot@.service` has the same steps), from the repository
+root:
+
+```bash
+cargo build --release -p cryptobot
+mkdir -p ~/.local/share/cryptobot/robot-bin ~/.config/systemd/user
+cp target/release/cryptobot ~/.local/share/cryptobot/robot-bin/
+cp deploy/cryptobot-robot@.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now cryptobot-robot@trend
+```
+
+- **Update**: `systemctl --user stop cryptobot-robot@trend`, copy the new binary, start it again.
+- **Remove**: `systemctl --user disable --now cryptobot-robot@trend`, then delete
+  `~/.config/systemd/user/cryptobot-robot@.service` and `robot-bin/`, and
+  `systemctl --user daemon-reload`. `<data-dir>/robots/trend/` keeps the history; delete it only
+  to forget the paper wallet.
+- **Follow**: `journalctl --user -u cryptobot-robot@trend -f`. Only errors are logged.
+- **Files** in `<data-dir>/robots/trend/`: the ones listed under **Robôs** below, plus
+  `state.json` (the robot's own; do not edit) and `archive/<at_ms>/` after a reset.
+- **Restart and late start**: the robot decides at once from the last closed candle, and never
+  twice for the same one.
+- **Bad or missing data**: nothing is traded, the status says why in Portuguese, and it tries
+  again after 30 s, then 1, 2, 4 and at most 5 minutes.
+- **Pause**: no buying; the rule still sells. **Reset**: sells the paper position at the best bid,
+  moves the files to `archive/<at_ms>/` and starts again; it waits while there is no price.
+  `control.jsonl` stays where it is.
+- A `state.json` that cannot be read stops the robot with an error rather than starting over.
+
 ## Desktop app
 
 `cargo run --release -p app` (binary `cryptobot-app`). Besides showing health and the current run,
@@ -112,6 +148,10 @@ it can do these things, and no others:
 | Robô ao vivo, Controles | Pausar compras (one click) / Retomar compras (confirmed) | The `cryptobot stop` / `resume` switch: writes `<data-dir>/paper/kill_switch.json`, appends to `control.jsonl` and sends the same `kill_switch` alert, as `config/alerts.toml` of the repository says. |
 | Controles | Iniciar, Parar, Reiniciar robô (confirmed) | `systemctl --user start\|stop\|restart cryptobot-paper.service` |
 | Controles | Reiniciar coletor (confirmed) | `systemctl --user restart cryptobot-collect.service` |
+| Robôs | A robot's switch on (confirmed) | `systemctl --user enable --now <unit>` |
+| Robôs | Switch off → Desligar o serviço | `systemctl --user disable --now <unit>` |
+| Robôs | Switch off → Pausar (não abre novas posições) | Moedas novas: the `cryptobot stop` switch. Candle robots: a line in their `control.jsonl`. |
+| A candle robot → Ajustes | Pausar, Retomar (confirmed), Zerar e recomeçar (confirmed) | A line in `<data-dir>/robots/<id>/control.jsonl` |
 
 - **Pausar compras is the emergency stop**: never disabled, one click also with a confirmation
   open ("Pausar compras agora"), and independent of the service actions and of what the window
@@ -144,6 +184,28 @@ it can do these things, and no others:
     "não deu para conferir", because only `cryptobot live` can verify the signature.
   - A log with a line longer than 32 MB, or that is not a regular file, makes the days and trades
     lines "não deu para ler".
+
+### Robôs (first screen)
+
+| Robot | Unit | Reads and writes |
+|---|---|---|
+| Moedas novas | `cryptobot-paper.service` | `<data-dir>/paper/`, as before. Its card opens **Robô ao vivo**. |
+| Tendência do Bitcoin | `cryptobot-robot@trend.service` | `<data-dir>/robots/trend/` |
+| Todas as estratégias | `cryptobot-robot@learner.service` | `<data-dir>/robots/learner/` |
+| Day trade | `cryptobot-robot@daytrade.service` | `<data-dir>/robots/daytrade/` |
+
+- A unit that is not installed shows **Em teste**; its switch and settings are disabled.
+- A candle robot's folder: `status.json`, `trades.jsonl`, `equity.jsonl` (written by the robot) and
+  `control.jsonl` (written by the window), in the format of
+  `.docs/plans/2026-12-23-several-robots.plan.md`. A missing file reads "Ainda não começou"; a line
+  that does not parse is skipped; a `status.json` that does not parse is announced on the card.
+  Only the last 4 MB of each list are read.
+- A pause or a reset is a request: the card says so until the robot applies it.
+- Top figures add the wallets in the chosen currency. Candle robots keep USDT; in BNB they are
+  converted at the newest price, past trades too. Moedas novas is left out of the total while its
+  USDT figures have no price (the first seconds after opening the window).
+- "Hoje" is since 00:00 UTC, the day of the daily candles. "Pior queda" is the largest share lost
+  from a peak of the wallet.
 
 ### Trades and the fictitious wallet
 

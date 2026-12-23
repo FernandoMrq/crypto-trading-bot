@@ -664,3 +664,47 @@ fn kline(symbol: &str, interval: &str, source: KlineSource, f: &[String]) -> Res
         seq: 0,
     })
 }
+
+const TICKER_URL: &str = "https://data-api.binance.vision/api/v3/ticker/bookTicker";
+
+/// Completed daily candles of `symbol` among the newest `limit`, in the order the API
+/// sent them. For a caller that reads the answer directly and keeps nothing in the store.
+pub async fn recent_daily_klines<H: HttpGet>(
+    http: &H,
+    symbol: &str,
+    limit: usize,
+    until_ms: i64,
+) -> Result<Vec<Kline>> {
+    let url = format!("{REST_BASE}?symbol={symbol}&interval=1d&limit={limit}");
+    let body = ok_body(http, &url).await?;
+    let mut klines = Vec::new();
+    for fields in rest_fields(&body)? {
+        let bar = kline(symbol, "1d", KlineSource::Rest, &fields)?;
+        if bar.close_time_ms < until_ms {
+            klines.push(bar);
+        }
+    }
+    Ok(klines)
+}
+
+/// Best bid and best ask of `symbol`, as the API wrote them.
+pub async fn best_bid_ask<H: HttpGet>(http: &H, symbol: &str) -> Result<(String, String)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BookTicker {
+        bid_price: String,
+        ask_price: String,
+    }
+    let body = ok_body(http, &format!("{TICKER_URL}?symbol={symbol}")).await?;
+    let ticker: BookTicker = serde_json::from_slice(&body)
+        .map_err(|e| CollectError::Parse(format!("book ticker: {e}")))?;
+    Ok((ticker.bid_price, ticker.ask_price))
+}
+
+async fn ok_body<H: HttpGet>(http: &H, url: &str) -> Result<Vec<u8>> {
+    let response = http.get(url).await?;
+    if response.status != 200 {
+        return Err(CollectError::Http(format!("http {}", response.status)));
+    }
+    Ok(response.body)
+}
