@@ -1,9 +1,81 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::io::Write;
 
 use bot_core::{Cursor, Event, EventFeed, FeedError, Kline, KlineSource};
 use store::{Store, StoreRow};
 
 const DAY_MS: i64 = 86_400_000;
+const HOUR_MS: i64 = 3_600_000;
+
+/// `--progress`: how far a command is, one JSON line per simulated hour. `step` of `steps`
+/// is the pass over the data being run; `done` of `total` counts hours over all passes.
+pub struct Progress {
+    write: Box<dyn Fn(&str)>,
+    step: Cell<usize>,
+    steps: Cell<usize>,
+    done: Cell<i64>,
+    total: Cell<i64>,
+}
+
+impl Progress {
+    pub fn new(write: impl Fn(&str) + 'static) -> Self {
+        Self {
+            write: Box::new(write),
+            step: Cell::new(0),
+            steps: Cell::new(0),
+            done: Cell::new(0),
+            total: Cell::new(0),
+        }
+    }
+
+    /// Writes to stderr; a line that cannot be written does not stop the run.
+    pub fn stderr() -> Self {
+        Self::new(|line| {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        })
+    }
+
+    /// Declares every pass the command will make, each a half-open `[from_ms, to_ms)`.
+    pub(crate) fn plan(&self, passes: &[(i64, i64)]) {
+        self.steps.set(passes.len());
+        self.total
+            .set(passes.iter().map(|&(a, b)| hours(a, b - 1)).sum());
+    }
+
+    fn hour(&self) {
+        self.done.set(self.done.get() + 1);
+        (self.write)(&format!(
+            r#"{{"step":{},"steps":{},"done":{},"total":{}}}"#,
+            self.step.get(),
+            self.steps.get(),
+            self.done.get(),
+            self.total.get()
+        ));
+    }
+}
+
+/// Simulated hours of the inclusive range, a partial one counting as one.
+fn hours(from_ms: i64, until_ms: i64) -> i64 {
+    (until_ms - from_ms) / HOUR_MS + 1
+}
+
+/// The hours of one feed already reported.
+struct Watch<'a> {
+    progress: &'a Progress,
+    from_ms: i64,
+    hours: i64,
+    sent: i64,
+}
+
+impl Watch<'_> {
+    fn reach(&mut self, hours: i64) {
+        while self.sent < hours {
+            self.sent += 1;
+            self.progress.hour();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplayOptions {
@@ -34,6 +106,7 @@ pub struct ReplayFeed<'a> {
     until_ms: i64,
     opts: ReplayOptions,
     buffer: VecDeque<Event>,
+    watch: Option<Watch<'a>>,
 }
 
 impl<'a> ReplayFeed<'a> {
@@ -54,7 +127,22 @@ impl<'a> ReplayFeed<'a> {
             until_ms,
             opts,
             buffer: VecDeque::new(),
+            watch: None,
         })
+    }
+
+    /// Reports this feed as the next pass of `progress`; the events delivered are the same.
+    pub fn with_progress(mut self, progress: Option<&'a Progress>) -> Self {
+        if let (Some(progress), Some(from_ms)) = (progress, self.next_ms) {
+            progress.step.set(progress.step.get() + 1);
+            self.watch = Some(Watch {
+                progress,
+                from_ms,
+                hours: hours(from_ms, self.until_ms),
+                sent: 0,
+            });
+        }
+        self
     }
 
     fn load_chunk(&mut self, lo: i64) -> Result<(), FeedError> {
@@ -103,11 +191,20 @@ impl EventFeed for ReplayFeed<'_> {
     fn next(&mut self) -> Option<Result<Event, FeedError>> {
         loop {
             if let Some(event) = self.buffer.pop_front() {
+                if let (Some(w), Event::Tick { at_ms }) = (&mut self.watch, &event) {
+                    w.reach((at_ms - w.from_ms) / HOUR_MS);
+                }
                 return Some(Ok(event));
             }
-            let lo = self.next_ms?;
+            let Some(lo) = self.next_ms else {
+                if let Some(w) = &mut self.watch {
+                    w.reach(w.hours);
+                }
+                return None;
+            };
             if let Err(e) = self.load_chunk(lo) {
                 self.next_ms = None;
+                self.watch = None;
                 return Some(Err(e));
             }
         }

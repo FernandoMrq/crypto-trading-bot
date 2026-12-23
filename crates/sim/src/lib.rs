@@ -20,7 +20,7 @@ use bot_core::{
 
 pub use costs::{GasOp, GasUnits, SimConfig, after_tax, amount_out};
 pub use fill::{Fill, Outcome};
-pub use replay_feed::{ReplayFeed, ReplayOptions, read_window};
+pub use replay_feed::{Progress, ReplayFeed, ReplayOptions, read_window};
 pub use risk_approver::{RiskApprover, risk_config_from_toml};
 
 use fill::{Market, settle};

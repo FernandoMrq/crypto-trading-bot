@@ -6,6 +6,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sim::Progress;
 use sim::dataset::{BuildRequest, ExportRequest, build_dataset, export_features};
 use sim::holdout::parse_time_ms;
 use store::Store;
@@ -50,6 +51,9 @@ pub struct BuildArgs {
     /// The dataset goes to <out-dir>/<dataset id>/
     #[arg(long, default_value = "runs/datasets")]
     out_dir: PathBuf,
+    /// Print one JSON line per simulated hour to stderr: step, steps, done, total
+    #[arg(long)]
+    progress: bool,
 }
 
 fn open(c: &CommonArgs) -> Result<Store, Box<dyn Error>> {
@@ -98,6 +102,7 @@ pub fn build(args: BuildArgs) -> Result<(), Box<dyn Error>> {
     let strategies = StrategyConfigs::from_toml(&read("strategies.toml")?)?;
     let probe = |min_age: i64, max_age: i64| strategies.label_probe(min_age, max_age);
     let store = open(c)?;
+    let progress = args.progress.then(Progress::stderr);
     let s = build_dataset(&BuildRequest {
         store: &store,
         features_toml: &read("features.toml")?,
@@ -111,6 +116,7 @@ pub fn build(args: BuildArgs) -> Result<(), Box<dyn Error>> {
         out_dir: &args.out_dir,
         runs_dir: &c.runs_dir,
         now_ms: now_ms()?,
+        progress: progress.as_ref(),
     })?;
     println!("dataset id: {}", s.dataset_id);
     println!("folder: {}", s.dir.display());

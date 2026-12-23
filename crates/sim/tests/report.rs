@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::rc::Rc;
 
 use bot_core::{
     Amount, Cursor, Gap, Kline, KlineSource, Pair, PairEvent, PairEventKind, Sellable, Table,
@@ -9,6 +11,7 @@ use bot_core::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sim::Progress;
 use sim::holdout::{HoldoutError, format_time_ms, parse_time_ms};
 use sim::report::{
     ReplayRequest, ReportError, StrategyBuild, StrategyFactory, WalkForward, replay,
@@ -318,6 +321,7 @@ fn request<'a>(
         diagnostic_no_risk: false,
         runs_dir,
         now_ms: D0 + 123_456,
+        progress: None,
     }
 }
 
@@ -601,6 +605,69 @@ fn the_sweep_has_one_row_per_latency_and_slippage_combination() {
         dir.join("metrics.json").is_file(),
         "the base run is still written"
     );
+}
+
+/// Runs `req` with and without progress; returns `file` of both runs and the lines.
+fn with_progress(req: &mut ReplayRequest, file: &str) -> (String, String, Vec<Value>) {
+    let read = |dir: std::path::PathBuf| std::fs::read_to_string(dir.join(file)).unwrap();
+    let quiet = read(replay(req).unwrap().dir);
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&lines);
+    let progress = Progress::new(move |l| sink.borrow_mut().push(l.to_owned()));
+    let loud_runs = TempDir::new().unwrap();
+    let loud = read(
+        replay(&ReplayRequest {
+            progress: Some(&progress),
+            runs_dir: loud_runs.path(),
+            ..*req
+        })
+        .unwrap()
+        .dir,
+    );
+    let lines = lines
+        .borrow()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    (quiet, loud, lines)
+}
+
+fn counts(lines: &[Value]) -> Vec<[u64; 4]> {
+    lines
+        .iter()
+        .map(|l| ["step", "steps", "done", "total"].map(|k| l[k].as_u64().unwrap()))
+        .collect()
+}
+
+#[test]
+fn progress_counts_the_hours_of_every_pass_and_changes_no_result() {
+    let data = TempDir::new().unwrap();
+    let runs = TempDir::new().unwrap();
+    let store = write_amm_store(data.path(), false);
+    let factory = |s| build("buy_every_new_pair", s);
+    let mut req = request(&store, &factory, runs.path());
+    req.to_ms = D0 + 90 * MIN;
+    req.sweep = true;
+
+    let (quiet, loud, lines) = with_progress(&mut req, "sweep.csv");
+
+    assert_eq!(quiet, loud);
+    // The base run and 12 variants, each one full hour and one partial one.
+    let expected: Vec<[u64; 4]> = (1..=26u64).map(|d| [d.div_ceil(2), 13, d, 26]).collect();
+    assert_eq!(counts(&lines), expected);
+
+    req.sweep = false;
+    req.to_ms = D0 + 3 * DAY;
+    req.walk_forward = Some(WalkForward {
+        window_days: 1,
+        step_days: 1,
+    });
+
+    let (quiet, loud, lines) = with_progress(&mut req, "walk_forward.csv");
+
+    assert_eq!(quiet, loud);
+    let expected: Vec<[u64; 4]> = (1..=48u64).map(|d| [d.div_ceil(24), 2, d, 48]).collect();
+    assert_eq!(counts(&lines), expected);
 }
 
 #[test]

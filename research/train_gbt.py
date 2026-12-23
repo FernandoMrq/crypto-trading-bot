@@ -7,6 +7,7 @@ was not possible, or the outcome is open): a row is positive when its class is `
 `unsellable` is a negative.
 
     uv run python train_gbt.py train --dataset <dataset dir> --out artifacts
+    uv run python train_gbt.py train --dataset <dataset dir> --progress
     uv run python train_gbt.py fixture --out ../crates/model/tests/fixtures
 """
 
@@ -244,7 +245,13 @@ def evaluate(
     }
 
 
-def train(ds: Dataset, out_dir: Path, seed: int) -> dict:
+def progress_line(step: int, done: int, total: int, **extra: float) -> None:
+    """One `--progress` line on stderr: step 1 tries the grid, step 2 writes the folds."""
+    line = {"step": step, "steps": 2, "done": done, "total": total, **extra}
+    print(json.dumps(line, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
+def train(ds: Dataset, out_dir: Path, seed: int, progress: bool = False) -> dict:
     """Trains every fold, picks hyperparameters on validation blocks, writes the artifacts."""
     n_features = len(ds.feature_names)
     split = {}
@@ -254,17 +261,21 @@ def train(ds: Dataset, out_dir: Path, seed: int) -> dict:
     # Hyperparameters: lowest log loss on the first (calibration) half of each validation block.
     # The second half is never used to choose anything.
     grid_results = []
-    for hp in GRID:
+    total = len(GRID) + len(split)
+    for done, hp in enumerate(GRID, 1):
         losses = []
         for train_rows, calib_rows, _ in split.values():
             model = fit(ds, train_rows, hp, seed)
             y = (ds.classes[calib_rows] == "win").astype(int)
             losses.append(cal.log_loss(positive_scores(model, ds.x[calib_rows]), y))
         grid_results.append({"hyperparameters": hp, "mean_log_loss": float(np.mean(losses))})
+        if progress:
+            progress_line(1, done, total, error=grid_results[-1]["mean_log_loss"])
     best = min(grid_results, key=lambda r: r["mean_log_loss"])["hyperparameters"]
 
     fold_reports = []
-    for fold, (train_rows, calib_rows, eval_rows) in sorted(split.items()):
+    folds = enumerate(sorted(split.items()), len(GRID) + 1)
+    for done, (fold, (train_rows, calib_rows, eval_rows)) in folds:
         model = fit(ds, train_rows, best, seed)
         y_cal = (ds.classes[calib_rows] == "win").astype(int)
         y_eval = (ds.classes[eval_rows] == "win").astype(int)
@@ -324,6 +335,8 @@ def train(ds: Dataset, out_dir: Path, seed: int) -> dict:
                 "onnx_vs_lightgbm_max_abs_diff": drift,
             }
         )
+        if progress:
+            progress_line(2, done, total)
     report = {
         "dataset_id": ds.dataset_id,
         "seed": seed,
@@ -403,11 +416,12 @@ def main() -> None:
     t.add_argument("--dataset", type=Path, required=True)
     t.add_argument("--out", type=Path, default=Path("artifacts"))
     t.add_argument("--seed", type=int, default=7)
+    t.add_argument("--progress", action="store_true", help="one JSON line per step on stderr")
     f = sub.add_parser("fixture", help="write the small parity fixture used by the Rust tests")
     f.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "train":
-        report = train(load_dataset(args.dataset), args.out, args.seed)
+        report = train(load_dataset(args.dataset), args.out, args.seed, args.progress)
         print(json.dumps(report["folds"], indent=2, sort_keys=True))
     else:
         make_fixture(args.out)

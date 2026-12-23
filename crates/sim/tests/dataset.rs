@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use arrow::array::{Array, Int64Array, StringArray};
 use bot_core::{
@@ -16,7 +18,7 @@ use sim::dataset::{
 use sim::holdout::HoldoutError;
 use sim::labels::{LabelClass, ProbeBuild, classify};
 use sim::splits::{Role, walk_forward};
-use sim::{Fill, Outcome};
+use sim::{Fill, Outcome, Progress};
 use store::Store;
 use strategies::{ExitConfig, NewPair, NewPairConfig, OrderConfig};
 use tempfile::TempDir;
@@ -399,6 +401,7 @@ fn build_with(
         out_dir: out,
         runs_dir: out,
         now_ms: D0,
+        progress: None,
     })
 }
 
@@ -521,6 +524,58 @@ fn the_embargo_keeps_every_training_label_closed_before_validation_starts() {
     assert!(walk_forward(&times, 2, horizon, horizon - 1).is_err());
     assert!(walk_forward(&times, 0, horizon, horizon).is_err());
     assert!(walk_forward(&times[..2], 2, horizon, horizon).is_err());
+}
+
+#[test]
+fn build_progress_counts_every_pass_and_changes_no_file() {
+    let dir = TempDir::new().unwrap();
+    let store = world().write(dir.path());
+    let (quiet_out, loud_out) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let lines = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&lines);
+    let progress = Progress::new(move |l| sink.borrow_mut().push(l.to_owned()));
+
+    let quiet = build(&store, quiet_out.path(), (D0, END), false).unwrap();
+    let loud = build_dataset(&BuildRequest {
+        store: &store,
+        features_toml: FEATURES_TOML,
+        labels_toml: LABELS_TOML,
+        sim_toml: &sim_toml(),
+        holdout_toml: &holdout_toml(1_000, 1_010),
+        probe: &probe,
+        from_ms: D0,
+        to_ms: END,
+        unlock_holdout: false,
+        out_dir: loud_out.path(),
+        runs_dir: loud_out.path(),
+        now_ms: D0,
+        progress: Some(&progress),
+    })
+    .unwrap();
+
+    assert_eq!(quiet.dataset_id, loud.dataset_id);
+    for name in [
+        "features.parquet",
+        "text.parquet",
+        "labels.parquet",
+        "folds.parquet",
+    ] {
+        assert_eq!(
+            std::fs::read(quiet.dir.join(name)).unwrap(),
+            std::fs::read(loud.dir.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    // Four hours of data: one pass for the features and one per decision age.
+    let expected: Vec<String> = (1..=12u32)
+        .map(|d| {
+            format!(
+                r#"{{"step":{},"steps":3,"done":{d},"total":12}}"#,
+                d.div_ceil(4)
+            )
+        })
+        .collect();
+    assert_eq!(*lines.borrow(), expected);
 }
 
 #[test]

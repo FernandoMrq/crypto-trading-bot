@@ -24,7 +24,7 @@ use crate::holdout::{Holdout, HoldoutError};
 use crate::labels::{Label, LabelClass, LabelConfig, ProbeFactory, label_rows};
 use crate::report::{manifest_hash, sha256_hex};
 use crate::splits::{Role, walk_forward};
-use crate::{ReplayFeed, ReplayOptions, SimConfig, SimError};
+use crate::{Progress, ReplayFeed, ReplayOptions, SimConfig, SimError};
 
 const WEI_PER_BNB: f64 = 1e18;
 const MANIFEST_KEY: &str = "cryptobot.feature_manifest_sha256";
@@ -140,9 +140,19 @@ pub fn feature_manifest_sha256(m: &FeatureManifest) -> String {
 pub fn collect_features(
     store: &Store,
     set: &FeatureSet,
-    (from_ms, to_ms): (i64, i64),
+    range: (i64, i64),
 ) -> Result<Vec<FeatureRow>, DatasetError> {
-    let mut feed = ReplayFeed::new(store, from_ms, to_ms - 1, ReplayOptions::default())?;
+    features_of(store, set, range, None)
+}
+
+fn features_of(
+    store: &Store,
+    set: &FeatureSet,
+    (from_ms, to_ms): (i64, i64),
+    progress: Option<&Progress>,
+) -> Result<Vec<FeatureRow>, DatasetError> {
+    let mut feed = ReplayFeed::new(store, from_ms, to_ms - 1, ReplayOptions::default())?
+        .with_progress(progress);
     let mut ctx = Context::new(ContextConfig::default());
     let mut clock = DecisionClock::new(set.config());
     let mut rows = Vec::new();
@@ -445,6 +455,7 @@ pub struct BuildRequest<'a> {
     pub out_dir: &'a Path,
     pub runs_dir: &'a Path,
     pub now_ms: i64,
+    pub progress: Option<&'a Progress>,
 }
 
 #[derive(Debug, Serialize)]
@@ -529,16 +540,13 @@ pub fn build_dataset(req: &BuildRequest) -> Result<BuildSummary, DatasetError> {
     );
 
     let range = (req.from_ms, req.to_ms);
-    let rows = collect_features(req.store, &set, range)?;
-    let labels: Vec<Label> = label_rows(
-        req.store,
-        &rows,
-        &set.config().decision_ages_ms,
-        req.probe,
-        &sim,
-        &label_cfg,
-        range,
-    )?;
+    if let Some(p) = req.progress {
+        // One pass for the features, then one per decision age for its labels.
+        p.plan(&vec![range; 1 + set.config().decision_ages_ms.len()]);
+    }
+    let rows = features_of(req.store, &set, range, req.progress)?;
+    let labels: Vec<Label> =
+        label_rows(req, &rows, &set.config().decision_ages_ms, &sim, &label_cfg)?;
     let horizon_ms = probe0.max_hold_ms + label_cfg.settle_grace_ms;
     let embargo_ms = horizon_ms + label_cfg.embargo_extra_ms;
     let labelled: Vec<i64> = rows

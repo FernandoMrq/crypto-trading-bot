@@ -20,8 +20,8 @@ use store::Store;
 
 use crate::holdout::{Holdout, HoldoutError, format_time_ms};
 use crate::{
-    ApproveAll, Approver, Outcome, ReplayFeed, ReplayOptions, Report, RiskApprover, SimConfig,
-    SimError, risk_config_from_toml, run,
+    ApproveAll, Approver, Outcome, Progress, ReplayFeed, ReplayOptions, Report, RiskApprover,
+    SimConfig, SimError, risk_config_from_toml, run,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -111,6 +111,8 @@ pub struct ReplayRequest<'a> {
     pub runs_dir: &'a Path,
     /// Wall clock, for the holdout log only.
     pub now_ms: i64,
+    /// Told of every simulated hour; changes nothing in the run.
+    pub progress: Option<&'a Progress>,
 }
 
 #[derive(Debug)]
@@ -582,7 +584,8 @@ fn simulate(
         ))
     };
     let inner = ReplayFeed::new(req.store, from_ms, to_ms - 1, ReplayOptions::default())
-        .map_err(|e| ReportError::Sim(e.into()))?;
+        .map_err(|e| ReportError::Sim(e.into()))?
+        .with_progress(req.progress);
     let mut feed = Observer {
         inner,
         from_ms,
@@ -911,6 +914,19 @@ pub fn replay(req: &ReplayRequest) -> Result<ReplaySummary, ReportError> {
         slippage_bps: None,
     };
     let range = (req.from_ms, req.to_ms);
+    if let Some(p) = req.progress {
+        p.plan(&match req.walk_forward {
+            Some(wf) => wf
+                .windows(req.from_ms, req.to_ms)
+                .iter()
+                .map(|w| w.test)
+                .collect(),
+            None if req.sweep => {
+                vec![range; 1 + SWEEP_LATENCIES.len() * SWEEP_SLIPPAGES_BPS.len()]
+            }
+            None => vec![range],
+        });
+    }
 
     let metrics = if let Some(wf) = req.walk_forward {
         let windows = wf.windows(req.from_ms, req.to_ms);

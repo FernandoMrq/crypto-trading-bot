@@ -11,9 +11,8 @@ use std::collections::BTreeMap;
 
 use bot_core::{ContextConfig, Cursor, Gap, Side, Strategy, Table};
 use serde::Deserialize;
-use store::Store;
 
-use crate::dataset::FeatureRow;
+use crate::dataset::{BuildRequest, FeatureRow};
 use crate::{ApproveAll, Fill, Outcome, ReplayFeed, ReplayOptions, SimConfig, SimError, run};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,14 +145,20 @@ pub fn classify(
 
 /// Labels every row, one probe run per decision age.
 pub fn label_rows(
-    store: &Store,
+    req: &BuildRequest,
     rows: &[FeatureRow],
     ages_ms: &[i64],
-    probe: &ProbeFactory,
     sim: &SimConfig,
     cfg: &LabelConfig,
-    (from_ms, to_ms): (i64, i64),
 ) -> Result<Vec<Label>, SimError> {
+    let BuildRequest {
+        store,
+        probe,
+        from_ms,
+        to_ms,
+        progress,
+        ..
+    } = *req;
     let tick_ms = ReplayOptions::default().tick_ms;
     let data_end_ms = to_ms - 1;
     let gaps: Vec<(i64, i64)> = store
@@ -167,7 +172,8 @@ pub fn label_rows(
     for (age_index, &age_ms) in ages_ms.iter().enumerate() {
         let mut p = probe(age_ms, age_ms + tick_ms - 1)
             .map_err(|e| SimError::Feed(bot_core::FeedError::InvalidOptions(e)))?;
-        let mut feed = ReplayFeed::new(store, from_ms, data_end_ms, ReplayOptions::default())?;
+        let mut feed = ReplayFeed::new(store, from_ms, data_end_ms, ReplayOptions::default())?
+            .with_progress(progress);
         let report = run(
             &mut feed,
             p.strategy.as_mut(),

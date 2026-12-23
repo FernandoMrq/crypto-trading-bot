@@ -13,6 +13,7 @@ use model::{
     SignalConfig,
 };
 use serde::Deserialize;
+use sim::Progress;
 use sim::dataset::{feature_manifest_sha256, feature_set_from_toml};
 use sim::holdout::parse_time_ms;
 use sim::labels::ProbeBuild;
@@ -68,6 +69,9 @@ pub struct ReplayArgs {
     /// Where run folders are written
     #[arg(long, default_value = "runs")]
     runs_dir: PathBuf,
+    /// Print one JSON line per simulated hour to stderr: step, steps, done, total
+    #[arg(long)]
+    progress: bool,
 }
 
 /// Laya veto settings shared by replay, paper and paper-compare.
@@ -415,6 +419,7 @@ pub fn run(args: ReplayArgs) -> Result<(), Box<dyn Error>> {
             laya.as_ref(),
         )
     };
+    let progress = args.progress.then(Progress::stderr);
     let summary = replay(&ReplayRequest {
         store: &store,
         factory: &factory,
@@ -435,6 +440,7 @@ pub fn run(args: ReplayArgs) -> Result<(), Box<dyn Error>> {
             .transpose()?,
         runs_dir: &args.runs_dir,
         now_ms: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64,
+        progress: progress.as_ref(),
     })?;
     println!("run folder: {}", summary.dir.display());
     if let Some(m) = summary.metrics {

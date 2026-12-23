@@ -166,6 +166,32 @@ def test_same_seed_and_dataset_give_identical_metrics_and_model(tmp_path, monkey
     assert onnx_a == onnx_b
 
 
+def test_progress_lines_count_every_attempt_and_fold_without_changing_the_result(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(tg, "GRID", tg.GRID[:2])
+    data = write_dataset(tmp_path / "d")
+    outputs, stderr = [], []
+    for out, flag in ((tmp_path / "quiet", []), (tmp_path / "loud", ["--progress"])):
+        argv = ["train_gbt.py", "train", "--dataset", str(data), "--out", str(out), *flag]
+        monkeypatch.setattr("sys.argv", argv)
+        tg.main()
+        captured = capsys.readouterr()
+        files = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+        outputs.append((captured.out, files))
+        stderr.append(captured.err)
+    assert outputs[0] == outputs[1]
+    assert '"step"' not in stderr[0]
+    lines = [json.loads(x) for x in stderr[1].splitlines() if x.startswith('{"step":')]
+    assert [(x["step"], x["steps"], x["done"], x["total"]) for x in lines] == [
+        (1, 2, 1, 4),
+        (1, 2, 2, 4),
+        (2, 2, 3, 4),
+        (2, 2, 4, 4),
+    ]
+    assert all(x["error"] > 0 for x in lines[:2]) and all("error" not in x for x in lines[2:])
+
+
 def test_fixture_is_reproducible_and_calibrations_apply(tmp_path):
     tg.make_fixture(tmp_path / "x")
     tg.make_fixture(tmp_path / "y")
