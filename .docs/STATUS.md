@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Train the slow-trend and all-strategies robots by .docs/research/robots-protocol.md, then show several robots in the app; the new-coin paper run is paused by the user since 2026-12-23"
+next_step: "Follow the Tendência do Bitcoin robot in paper ('in test', installed and running); day trade stays off until a pre-registered test passes; pending app backlog: job-runner, simulate-view, retrain-pipeline, training-view, install-app"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-23
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
@@ -25,6 +25,16 @@ Laya and strategy evaluations are recorded. Four plans run in order:
 health, the current paper run with its trades and price charts, pauses and resumes buys, starts,
 stops and restarts `cryptobot-paper`, restarts the collector, and lists why real money is locked.
 It cannot sign, trade or enable live. Operation: `ops/runbook.md`.
+
+**Several robots and the candle robot (2026-12-23):** the first screen is **Robôs**, with one card
+per robot (Moedas novas, Tendência do Bitcoin, Todas as estratégias, Day trade) and a switch and
+file-based pause/reset for the candle robots. `cryptobot-robot@trend.service` is installed and
+running on paper money with 1,000 USDT; it follows the daily BTC trend rule and is marked
+"Em teste"/"Sem vantagem comprovada". The new-coin run stays paused and
+`cryptobot-paper.service` is inactive. Todas as estratégias and Day trade have no runtime: the
+daily learner did not beat its control and the 30-futures 8-hour learner lost 13.75 bps per trade
+after costs (`.docs/research/daytrade-futures-ml-results.md`), so day trade stays off. The period
+2024-01 to 2025-05 remains sealed.
 
 ## Latest verdicts (2026-12-21)
 

@@ -156,3 +156,37 @@ remembered by everyone; if trend passes on other coins, test it forward on paper
 
 Recommendation, waiting for the user: three robots in the app (new coins, paused; slow trend, paper after its
 test; day trade, off until a test passes). Test order: trend on 30 other coins, then ranking, then crowded side.
+
+## Review of 2026-12-23: day-trade ledger after all tests
+
+The user asked to review everything and continue building a day-trade robot that works without
+overfitting, training on historical data. This is the complete ledger and the last pre-registered
+test (`daytrade-futures-ml.md`, result in `robots-results.md` and `daytrade-futures-ml-results.md`).
+
+| Test | Data | Result after costs | Verdict |
+|---|---|---|---|
+| 1m LightGBM, 4 majors, 5/15/60 min | spot, Nov–Dec 2026 frozen test | -28.6 bps/trade [-41.0, -14.5], gross -6.6, 601 trades | no edge |
+| 20 spot rules (rebound, squeeze, lead-lag, US open, trend) | 2025-06 to 2026-10 | all negative; best gross +5.5 vs 22 cost | fails |
+| Futures rules F1/F1b/F2/F3/F3b + one 4-coin tree model | 2022-2023, 5m | F1 8 h -10.1 [-48.8,+20.1]; 24 h +16 [-37,+67]; model -27.9; control with the answer +134.7 | fails |
+| 9 classic rules (trend, swing, breakout, RSI, Bollinger, grid, scalping) | 2017-2023 + 2025-2026 | 28-day weekly momentum timing +26/+30/+11 but not significant; day-trade rules lose; scalping -11.1 bps/trade over 18k trades | fails mark |
+| Ranking 30 futures (1 day reversal, 1 week momentum) | 2022-2023 | -19.0 [-31.9,-7.5] / -24.6 [-108,+50] bps/day or week | fails |
+| Crowded side on 30 futures, 8 h / 24 h | 2022-2023 | -10.1 [-48.8,+20.1] / +16.0 [-37,+66.9]; 24 h -8.7 against BTC hedge, one SOL trade = 71% of gain | fails |
+| Funding carry, weekend trend, spot/perpetual hedge, V4, new-coin Rule A | 2025-08/09 to 2026-10 or 2017-2023 | carry -63%/first year; weekend -9%; hedge 0.9%/yr; V4 adds nothing over brake; Rule A used future snapshots | dropped |
+| Slow trend and all-strategies daily learner | 2018-2023, 2025-2026 | slow trend fails mark; learner weak (rank corr ~0.02); V4 = BTC trend brake | not proven |
+| BTC daily trend + volatility cap | 2025-09 to 2026-10, once | +4%/yr, fall -17%, without best 4 days ~0 | goes to paper, "in test"; not day trade |
+| **New: 30-futures cross-sectional LightGBM, hourly, 8 h hold, 60 features** | **2022-07 to 2023-12, 1 run, 9,876 trades** | **gross +5.98, net -13.75 bps/trade [-19.10, -8.50]; rank corr +0.027; decile spread +12.9 gross vs ~19 cost; beats random by 5.4 bps but loses** | **fails** |
+
+The new test was the one test promised in `robots-protocol.md` and never run at 30-coin scale. It was
+written before training (fixed features, model, quarterly walk-forward, 8-hour label embargo, costs,
+funding, pass mark). It was run once with no tuning. It found a small real cross-sectional ranking
+signal: rank correlation positive in all six quarters (+0.007 to +0.043) and top decile against
+bottom +12.9 bps gross over 8 hours. Costs are about 19 bps round trip, so it loses in every quarter
+(2022-H2 -10.9, 2023 -15.2 bps/trade). Per the written rule, the sealed period 2024-01 to 2025-05 was
+not opened and no second version is tried on 2022-2023.
+
+Summary: **no day-trade rule has passed any test after all rounds.** The three advisers gave any
+day-trade robot 3% to 5% chance of beating costs; the evidence now agrees. The honest next options,
+in order: (1) leave the day-trade robot off and keep the daily BTC trend robot in paper "in test";
+(2) if day trade continues, the missing input is order-flow/book data that does not exist for free
+historically, so record it live and pre-register a forward test; (3) do not search more variants on
+the same years, because that is what would make the result overfitted ("viciado").
