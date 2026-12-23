@@ -6,8 +6,8 @@ use bot_core::{
 };
 use proptest::prelude::*;
 use store::{
-    ManifestEntry, NormalizeError, NormalizedRows, Normalizer, SegmentMeta, Store, StoreError,
-    StoreRow,
+    ManifestEntry, NormalizeError, NormalizedRows, Normalizer, PartCache, SegmentMeta, Store,
+    StoreError, StoreRow, Tail, newest_available_at, scan_range_at,
 };
 use tempfile::TempDir;
 
@@ -535,6 +535,46 @@ fn assert_ranges_match_a_full_read(store: &Store, stored: usize) {
 }
 
 #[test]
+fn a_read_without_a_store_returns_the_rows_of_scan_range() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let cache = PartCache::default();
+    let ranges = [
+        (-1, 3 * DAY),
+        (DAY - 1, DAY + 500),
+        (DAY + 500, 2 * DAY),
+        (5 * DAY, 9 * DAY),
+    ];
+    // Appended between reads through the same cache, over three UTC days.
+    for round in 0..3 {
+        let base = round * DAY;
+        store
+            .append(&[
+                kline(10 * round + 1, base + 900, 0),
+                kline(10 * round + 2, base + 10, 1),
+            ])
+            .unwrap();
+        store
+            .append(&[kline(10 * round + 3, base + 500, 0)])
+            .unwrap();
+        for (from, to) in ranges {
+            let (after, until) = (Cursor::end_of(from), Cursor::end_of(to));
+            let all = store.scan_range::<Kline>(after, until).unwrap();
+            let read = |wanted: fn(&Kline) -> bool| {
+                scan_range_at(dir.path(), &cache, after, until, wanted).unwrap()
+            };
+            assert_eq!(read(|_| true), all);
+            let odd: Vec<Kline> = all
+                .iter()
+                .filter(|k| k.open_time_ms % 2 == 1)
+                .cloned()
+                .collect();
+            assert_eq!(read(|k| k.open_time_ms % 2 == 1), odd);
+        }
+    }
+}
+
+#[test]
 fn range_reads_equal_a_full_read_over_overlapping_unordered_and_single_row_parts() {
     let dir = TempDir::new().unwrap();
     let store = Store::open(dir.path()).unwrap();
@@ -650,4 +690,33 @@ fn a_rebuild_is_seen_by_this_handle_and_by_a_reader_that_was_already_open() {
 
     assert_eq!(times(&store), [1100]);
     assert_eq!(times(&reader), [1100]);
+}
+
+#[test]
+fn newest_available_at_follows_new_parts_across_the_utc_day() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let mut tail = Tail::default();
+    let mut newest =
+        |now: i64| newest_available_at(dir.path(), Table::Klines, now, &mut tail).unwrap();
+    assert_eq!(newest(10 * DAY), None);
+
+    store.append(&[kline(1, 10 * DAY + 50, 0)]).unwrap();
+    store.append(&[kline(2, 10 * DAY + 20, 0)]).unwrap();
+    assert_eq!(newest(10 * DAY + 60), Some(10 * DAY + 50));
+    store.append(&[kline(3, 10 * DAY + 70, 0)]).unwrap();
+    assert_eq!(newest(10 * DAY + 80), Some(10 * DAY + 70));
+
+    // Midnight: nothing for the new day yet, then its first part.
+    assert_eq!(newest(11 * DAY + 5), Some(10 * DAY + 70));
+    store.append(&[kline(4, 11 * DAY + 10, 0)]).unwrap();
+    assert_eq!(newest(11 * DAY + 20), Some(11 * DAY + 10));
+
+    // A folder dated in the future (wrong clock) is not the newest data.
+    store.append(&[kline(5, 30 * DAY, 0)]).unwrap();
+    let mut fresh = Tail::default();
+    assert_eq!(
+        newest_available_at(dir.path(), Table::Klines, 11 * DAY + 30, &mut fresh).unwrap(),
+        Some(11 * DAY + 10)
+    );
 }

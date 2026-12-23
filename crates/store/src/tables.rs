@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use arrow::record_batch::RecordBatch;
@@ -37,9 +38,16 @@ pub(crate) const DEFAULT_LOADED_DATES: usize = 3;
 ///
 /// shortcut: never evicted, so it grows with every day a process reads; drop old days if a
 /// long run's memory ever matters.
-pub(crate) type PartRanges = HashMap<PathBuf, DayRanges>;
+#[derive(Default)]
+pub struct PartCache(Mutex<HashMap<PathBuf, DayRanges>>);
 
-pub(crate) struct DayRanges {
+impl PartCache {
+    pub(crate) fn clear(&self) {
+        lock(&self.0).clear();
+    }
+}
+
+struct DayRanges {
     /// Birth time of the directory: parts never change, but a rebuild, even by another
     /// process, recreates the directory and reuses their names.
     born: SystemTime,
@@ -144,63 +152,6 @@ impl Store {
         Ok(())
     }
 
-    /// Reads the date partitions whose directory name passes `keep`, skipping the parts
-    /// with no `available_at_ms` in `from_ms..=until_ms`. Rows outside it can be returned.
-    pub(crate) fn read_days<R: StoreRow>(
-        &self,
-        keep: impl Fn(&str) -> bool,
-        from_ms: i64,
-        until_ms: i64,
-    ) -> Result<Vec<R>> {
-        let table_dir = self.root.join("tables").join(R::TABLE.as_str());
-        let misses = |span: Option<(i64, i64)>| {
-            span.is_some_and(|(first, last)| last < from_ms || first > until_ms)
-        };
-        let mut out = Vec::new();
-        for day in subdirs(&table_dir)? {
-            if !day.file_name().and_then(|n| n.to_str()).is_some_and(&keep) {
-                continue;
-            }
-            // Without a birth time (unsupported file system) nothing is remembered.
-            let born = std::fs::metadata(&day).and_then(|m| m.created()).ok();
-            // Listed on every read, so parts added since the last one are seen.
-            for part in parts(&day)? {
-                let Some(name) = part.file_name() else {
-                    continue;
-                };
-                let known = born.and_then(|born| {
-                    let ranges = lock(&self.ranges);
-                    let cached = ranges.get(&day).filter(|d| d.born == born)?;
-                    cached.spans.get(name).copied()
-                });
-                if known.is_some_and(misses) {
-                    continue;
-                }
-                let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&part)?)?;
-                if known.is_none() {
-                    let span = time_span(reader.metadata());
-                    if let Some(born) = born {
-                        let empty = || DayRanges {
-                            born,
-                            spans: HashMap::new(),
-                        };
-                        let mut ranges = lock(&self.ranges);
-                        let cached = ranges.entry(day.clone()).or_insert_with(empty);
-                        if cached.born != born {
-                            *cached = empty();
-                        }
-                        cached.spans.insert(name.to_owned(), span);
-                    }
-                    if misses(span) {
-                        continue;
-                    }
-                }
-                read_part(reader, &mut out)?;
-            }
-        }
-        Ok(out)
-    }
-
     fn read_day<R: StoreRow>(&self, day: &str) -> Result<Vec<R>> {
         let dir = self.root.join("tables").join(R::TABLE.as_str()).join(day);
         let mut out = Vec::new();
@@ -212,6 +163,129 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Reads the date partitions whose directory name passes `keep`, skipping the parts with no
+/// `available_at_ms` in `from_ms..=until_ms`. Only rows `wanted` accepts are kept.
+pub(crate) fn read_days<R: StoreRow>(
+    root: &Path,
+    cache: &PartCache,
+    keep: impl Fn(&str) -> bool,
+    (from_ms, until_ms): (i64, i64),
+    wanted: impl Fn(&R) -> bool,
+) -> Result<Vec<R>> {
+    let table_dir = root.join("tables").join(R::TABLE.as_str());
+    let misses = |span: Option<(i64, i64)>| {
+        span.is_some_and(|(first, last)| last < from_ms || first > until_ms)
+    };
+    let mut out = Vec::new();
+    let mut part_rows = Vec::new();
+    for day in subdirs(&table_dir)? {
+        if !day.file_name().and_then(|n| n.to_str()).is_some_and(&keep) {
+            continue;
+        }
+        // Without a birth time (unsupported file system) nothing is remembered.
+        let born = std::fs::metadata(&day).and_then(|m| m.created()).ok();
+        // Listed on every read, so parts added since the last one are seen.
+        for part in parts(&day)? {
+            let Some(name) = part.file_name() else {
+                continue;
+            };
+            let known = born.and_then(|born| {
+                let ranges = lock(&cache.0);
+                let cached = ranges.get(&day).filter(|d| d.born == born)?;
+                cached.spans.get(name).copied()
+            });
+            if known.is_some_and(misses) {
+                continue;
+            }
+            let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&part)?)?;
+            if known.is_none() {
+                let span = time_span(reader.metadata());
+                if let Some(born) = born {
+                    let empty = || DayRanges {
+                        born,
+                        spans: HashMap::new(),
+                    };
+                    let mut ranges = lock(&cache.0);
+                    let cached = ranges.entry(day.clone()).or_insert_with(empty);
+                    if cached.born != born {
+                        *cached = empty();
+                    }
+                    cached.spans.insert(name.to_owned(), span);
+                }
+                if misses(span) {
+                    continue;
+                }
+            }
+            read_part(reader, &mut part_rows)?;
+            out.extend(part_rows.drain(..).filter(|r| wanted(r)));
+        }
+    }
+    Ok(out)
+}
+
+/// Where [`newest_available_at`] stopped in one table.
+#[derive(Debug, Default)]
+pub struct Tail {
+    day: PathBuf,
+    part: u64,
+    newest_ms: Option<i64>,
+}
+
+/// Parts read on the first call: one collector cycle writes several (one per Binance
+/// symbol), and a backfilled part can be older than the one before it.
+const TAIL_PARTS: u64 = 16;
+
+/// The newest `available_at_ms` of `table`, for health checks. It opens no [`Store`]
+/// (loading the manifest costs hundreds of MB) and, after the first call with the same
+/// `tail`, reads only the footers of the parts written since, without listing the day.
+///
+/// shortcut: part numbers are taken as contiguous, which `append` guarantees.
+pub fn newest_available_at(
+    root: &Path,
+    table: Table,
+    now_ms: i64,
+    tail: &mut Tail,
+) -> Result<Option<i64>> {
+    let table_dir = root.join("tables").join(table.as_str());
+    let part = |day: &Path, n: u64| day.join(format!("part-{n}.parquet"));
+    let today = table_dir.join(date_dir(now_ms));
+    // Right after midnight UTC today's folder may not exist yet, so yesterday stays current.
+    let current = part(&tail.day, tail.part).is_file() && (tail.day == today || !today.is_dir());
+    if !current {
+        *tail = Tail::default();
+        // Newest first; folders dated after today come from a wrong clock.
+        for day in subdirs(&table_dir)?.into_iter().rev() {
+            if day > today {
+                continue;
+            }
+            let Some(last) = parts(&day)?.iter().filter_map(|p| part_number(p)).max() else {
+                continue;
+            };
+            for n in last.saturating_sub(TAIL_PARTS - 1)..=last {
+                if part(&day, n).is_file() {
+                    tail.newest_ms = tail.newest_ms.max(part_newest(&part(&day, n))?);
+                }
+            }
+            tail.day = day;
+            tail.part = last;
+            break;
+        }
+        return Ok(tail.newest_ms);
+    }
+    while part(&tail.day, tail.part + 1).is_file() {
+        let newest = part_newest(&part(&tail.day, tail.part + 1))?;
+        tail.part += 1;
+        tail.newest_ms = tail.newest_ms.max(newest);
+    }
+    Ok(tail.newest_ms)
+}
+
+/// From the footer only; no row is decoded.
+fn part_newest(path: &Path) -> Result<Option<i64>> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    Ok(time_span(reader.metadata()).map(|(_, last)| last))
 }
 
 fn read_part<R: StoreRow>(

@@ -1,0 +1,531 @@
+//! The run's `audit.jsonl`, read a few new lines at a time into positions, buy decisions and
+//! closed trades. Money stays in wei; positions use the bot's own `PositionBook`, so costs
+//! split and round as they did in the run.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bot_core::{Amount, Cursor, PositionBook};
+use serde_json::Value;
+
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Sent, not settled yet.
+    Waiting,
+    Bought,
+    /// Not sent: the risk rule or the simulator's reason, as written.
+    Refused(String),
+    /// Sent and not filled: the outcome as written.
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub at_ms: i64,
+    pub pair: String,
+    pub chance: Option<f64>,
+    pub expected_bnb: Option<f64>,
+    pub verdict: Verdict,
+}
+
+/// One side of a trade.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Leg {
+    pub at_ms: i64,
+    pub block: u64,
+    pub wei: u128,
+    pub tokens: u128,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trade {
+    pub pair: String,
+    pub token: String,
+    /// The first buy, with the totals of every buy.
+    pub buy: Leg,
+    /// The sell that closed the position; `wei` is zero when it was written off.
+    pub sell: Leg,
+    /// Proceeds minus cost minus every gas payment on this position.
+    pub result_wei: i128,
+    /// The closing sell's reason and outcome, as written.
+    pub exit: String,
+    pub outcome: String,
+}
+
+/// What the run's first record says about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunStart {
+    pub strategy: String,
+    pub strategy_version: String,
+    /// `none` for rule-based strategies.
+    pub model: String,
+    pub risk_rule_version: String,
+    /// First instant of the data it read.
+    pub from_ms: i64,
+    /// Wall clock when it started.
+    pub started_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ledger {
+    pub run: Option<RunStart>,
+    /// Hash of the strategy's configuration, as written on its orders.
+    pub config_hash: Option<String>,
+    /// Data time of the newest record.
+    pub last_ms: Option<i64>,
+    pub book: PositionBook,
+    /// Buy decisions, oldest first.
+    pub decisions: Vec<Decision>,
+    /// Closed trades, oldest first.
+    pub trades: Vec<Trade>,
+    /// `(delivered at ms, signed wei)` of every settled order that moved money.
+    pub results: Vec<(i64, i128)>,
+    /// Entry leg and result so far of each open position, by pair.
+    open: BTreeMap<String, (Leg, i128)>,
+    /// Decision waiting for its fill, by pair and the cursor it was made on.
+    waiting: HashMap<(String, i64, u64), usize>,
+}
+
+impl Ledger {
+    /// The entry of an open position.
+    pub fn entry(&self, pair: &str) -> Option<Leg> {
+        self.open.get(pair).map(|(leg, _)| *leg)
+    }
+
+    /// As `PositionBook::realized_since`.
+    pub fn result_since(&self, from_ms: i64) -> i128 {
+        self.results
+            .iter()
+            .filter(|(at, _)| *at >= from_ms)
+            .fold(0, |sum: i128, (_, wei)| sum.saturating_add(*wei))
+    }
+
+    /// Result of each UTC day with a settled order, by the day's start.
+    pub fn by_day(&self) -> BTreeMap<i64, i128> {
+        let mut days = BTreeMap::new();
+        for (at, wei) in &self.results {
+            let day = at.saturating_sub(at.rem_euclid(DAY_MS));
+            let total: &mut i128 = days.entry(day).or_insert(0);
+            *total = total.saturating_add(*wei);
+        }
+        days
+    }
+
+    /// Applies one complete line; a line that is not a known record changes nothing.
+    pub fn apply(&mut self, line: &str) {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        self.last_ms = self
+            .last_ms
+            .max(record["cursor"]["available_at_ms"].as_i64());
+        if let (None, Some(hash)) = (&self.config_hash, record["intent"]["config_hash"].as_str()) {
+            self.config_hash = Some(hash.to_owned());
+        }
+        match record["kind"].as_str() {
+            // A run restarted into the same folder starts its book again.
+            Some("run_start") => {
+                *self = Ledger {
+                    run: run_start(&record),
+                    ..Ledger::default()
+                };
+            }
+            Some("decision") => {
+                self.decision(&record);
+            }
+            Some("fill") => {
+                self.fill(&record);
+            }
+            _ => {}
+        }
+    }
+
+    fn decision(&mut self, record: &Value) -> Option<()> {
+        let intent = &record["intent"];
+        if intent["side"].as_str()? != "buy" {
+            return None;
+        }
+        let pair = intent["pair"].as_str()?;
+        let at = &record["cursor"];
+        let at_ms = at["available_at_ms"].as_i64()?;
+        let reason = intent["reason"].as_str()?;
+        let number = |key: &str| {
+            reason
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix(key)?.strip_prefix('='))
+                .and_then(|v| v.parse::<f64>().ok())
+        };
+        let risk = &record["risk"];
+        let verdict = if risk["approved"].as_bool()? {
+            Verdict::Waiting
+        } else {
+            let rule = risk["reason"].as_str()?;
+            let unmeasured = rule == "HighTax"
+                && risk["checks"].as_array().is_some_and(|checks| {
+                    checks.iter().any(|c| {
+                        c["value"]
+                            .as_str()
+                            .is_some_and(|v| v.contains("measured=false"))
+                    })
+                });
+            Verdict::Refused(if unmeasured {
+                format!("{rule}:unmeasured")
+            } else {
+                rule.to_owned()
+            })
+        };
+        let key = (pair.to_owned(), at_ms, at["seq"].as_u64()?);
+        self.waiting.insert(key, self.decisions.len());
+        self.decisions.push(Decision {
+            at_ms,
+            pair: pair.to_owned(),
+            chance: number("probability"),
+            expected_bnb: number("expected_value_bnb"),
+            verdict,
+        });
+        Some(())
+    }
+
+    fn fill(&mut self, record: &Value) -> Option<()> {
+        let intent = &record["intent"];
+        let side = intent["side"].as_str()?;
+        let pair = intent["pair"].as_str()?;
+        let token = intent["token"].as_str()?;
+        let outcome = record["outcome"].as_str()?;
+        let amount = |key: &str| record[key].as_str()?.parse::<u128>().ok();
+        let (amount_in, amount_out) = (amount("amount_in")?, amount("amount_out")?);
+        let gas = i128::try_from(amount("gas_wei")?).ok()?;
+        let at = Cursor::new(
+            record["cursor"]["available_at_ms"].as_i64()?,
+            record["cursor"]["seq"].as_u64()?,
+        );
+        let block = record["executed_block"].as_u64().unwrap_or(0);
+        let cost = |book: &PositionBook| book.position(pair).map_or(0, |p| p.cost.0);
+        let before = cost(&self.book);
+        let mut proceeds = 0;
+        match (side, outcome) {
+            ("buy", "filled") => {
+                self.book.add_fill(
+                    pair,
+                    token,
+                    Amount(amount_out),
+                    Amount(amount_in),
+                    block,
+                    at,
+                );
+                let first = Leg {
+                    at_ms: at.available_at_ms,
+                    block,
+                    ..Leg::default()
+                };
+                let (leg, _) = self.open.entry(pair.to_owned()).or_insert((first, 0));
+                leg.wei = leg.wei.saturating_add(amount_in);
+                leg.tokens = leg.tokens.saturating_add(amount_out);
+            }
+            ("sell", "filled") => {
+                self.book.reduce(pair, Amount(amount_in));
+                proceeds = amount_out;
+            }
+            ("sell", "rugged" | "unsellable") => {
+                self.book.write_off(pair);
+            }
+            _ => {}
+        }
+        // The formula of `sim`'s settlement: what came back, minus the cost that left the
+        // position, minus gas.
+        let left = if side == "sell" {
+            before.saturating_sub(cost(&self.book))
+        } else {
+            0
+        };
+        let result = i128::try_from(proceeds)
+            .ok()?
+            .saturating_sub(i128::try_from(left).ok()?)
+            .saturating_sub(gas);
+        if result != 0 {
+            self.results.push((at.available_at_ms, result));
+        }
+        if let Some((_, so_far)) = self.open.get_mut(pair) {
+            *so_far = so_far.saturating_add(result);
+        }
+        if side == "sell"
+            && self.book.position(pair).is_none()
+            && let Some((buy, result_wei)) = self.open.remove(pair)
+        {
+            self.trades.push(Trade {
+                pair: pair.to_owned(),
+                token: token.to_owned(),
+                buy,
+                sell: Leg {
+                    at_ms: at.available_at_ms,
+                    block,
+                    wei: proceeds,
+                    tokens: amount_in,
+                },
+                result_wei,
+                exit: intent["reason"].as_str()?.to_owned(),
+                outcome: outcome.to_owned(),
+            });
+        }
+        if side == "buy" {
+            let made_on = &intent["input_cursor"];
+            let key = (
+                pair.to_owned(),
+                made_on["available_at_ms"].as_i64()?,
+                made_on["seq"].as_u64()?,
+            );
+            let decision = self.decisions.get_mut(self.waiting.remove(&key)?)?;
+            decision.verdict = match outcome {
+                "filled" => Verdict::Bought,
+                // A refusal by the risk engine is already named by its decision.
+                "rejected" if matches!(decision.verdict, Verdict::Refused(_)) => return Some(()),
+                "rejected" => Verdict::Refused(record["detail"].as_str()?.to_owned()),
+                other => Verdict::Failed(other.to_owned()),
+            };
+        }
+        Some(())
+    }
+}
+
+fn run_start(record: &Value) -> Option<RunStart> {
+    let text = |key: &str| record[key].as_str().map(str::to_owned);
+    Some(RunStart {
+        strategy: text("strategy")?,
+        strategy_version: text("strategy_version")?,
+        model: text("model").unwrap_or_else(|| "none".to_owned()),
+        risk_rule_version: text("risk_rule_version")?,
+        from_ms: record["from_ms"].as_i64()?,
+        started_ms: record["started_ms"].as_i64()?,
+    })
+}
+
+/// What one call reads at most. A run of several days writes well under a megabyte.
+const CALL_CAP: u64 = 32 << 20;
+
+/// Where the reading of one audit file stopped.
+#[derive(Default)]
+pub struct AuditTail {
+    path: PathBuf,
+    inode: u64,
+    offset: u64,
+    ledger: Arc<Ledger>,
+    /// The file's length when a line with no end was found in it: it is not read again.
+    endless: Option<u64>,
+}
+
+impl AuditTail {
+    /// Reads what `path` gained since the last call. Another path, a replaced file or a
+    /// shorter one starts over; a half-written last line waits for the next call. At most
+    /// `CALL_CAP` bytes are read, and a line longer than that makes the file unreadable.
+    pub fn read(&mut self, path: &Path) -> std::io::Result<Arc<Ledger>> {
+        let mut file = exec::open_regular(path)?;
+        let meta = file.metadata()?;
+        let shortest = self.offset.max(self.endless.unwrap_or(0));
+        if path != self.path || meta.ino() != self.inode || meta.len() < shortest {
+            *self = AuditTail {
+                path: path.to_owned(),
+                inode: meta.ino(),
+                ..AuditTail::default()
+            };
+        }
+        let endless = || Error::new(ErrorKind::InvalidData, "a line with no end");
+        if self.endless.is_some() {
+            return Err(endless());
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut new = Vec::new();
+        file.take(CALL_CAP).read_to_end(&mut new)?;
+        if let Some(end) = new.iter().rposition(|b| *b == b'\n') {
+            let ledger = Arc::make_mut(&mut self.ledger);
+            for line in String::from_utf8_lossy(&new[..end]).lines() {
+                ledger.apply(line);
+            }
+            self.offset += end as u64 + 1;
+        } else if new.len() as u64 == CALL_CAP {
+            self.endless = Some(meta.len());
+            return Err(endless());
+        }
+        Ok(Arc::clone(&self.ledger))
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    #![allow(clippy::unwrap_used)]
+    use std::fs::File;
+    use std::io::Write;
+
+    use super::*;
+
+    /// A finished `filtered_new_pair` run, as the bot wrote it, with the total and day of
+    /// its `status.json`.
+    pub const FIXTURE: &str = include_str!("../tests/fixtures/audit.jsonl");
+    pub const FIXTURE_TODAY_WEI: i128 = 5_712_459_076_920_029;
+    pub const FIXTURE_DAY_START: i64 = 1_795_996_800_000;
+
+    pub fn fixture() -> Ledger {
+        let mut ledger = Ledger::default();
+        FIXTURE.lines().for_each(|line| ledger.apply(line));
+        ledger
+    }
+
+    #[test]
+    fn the_day_total_of_a_recorded_run_is_the_one_in_its_status() {
+        let ledger = fixture();
+
+        assert_eq!(ledger.result_since(FIXTURE_DAY_START), FIXTURE_TODAY_WEI);
+        assert_eq!(
+            ledger.by_day().get(&FIXTURE_DAY_START),
+            Some(&FIXTURE_TODAY_WEI)
+        );
+        assert!(!ledger.trades.is_empty() && ledger.book.positions().next().is_none());
+        // Every buy was settled, so the trades and the failed buys add up to the total.
+        let trades: i128 = ledger.trades.iter().map(|t| t.result_wei).sum();
+        assert_eq!(trades, ledger.result_since(0));
+    }
+
+    fn intent(side: &str, at: i64, reason: &str) -> String {
+        format!(
+            r#"{{"side":"{side}","pair":"0xp","token":"0xt","reason":"{reason}","input_cursor":{{"available_at_ms":{at},"seq":1}}}}"#
+        )
+    }
+
+    fn decision(at: i64, rule: Option<&str>) -> String {
+        let risk = rule.map_or_else(
+            || r#"{"approved":true,"reason":null,"checks":[]}"#.to_owned(),
+            |r| {
+                format!(
+                    r#"{{"approved":false,"reason":"{r}","checks":[{{"value":"1000 measured=false"}}]}}"#
+                )
+            },
+        );
+        format!(
+            r#"{{"kind":"decision","cursor":{{"available_at_ms":{at},"seq":1}},"intent":{},"risk":{risk}}}"#,
+            intent("buy", at, "m probability=0.8 expected_value_bnb=0.001")
+        )
+    }
+
+    fn fill(side: &str, at: i64, outcome: &str, amounts: (u64, u64, u64)) -> String {
+        let (amount_in, amount_out, gas) = amounts;
+        format!(
+            r#"{{"kind":"fill","cursor":{{"available_at_ms":{},"seq":1}},"intent":{},"outcome":"{outcome}","detail":"unknown pair","executed_block":7,"amount_in":"{amount_in}","amount_out":"{amount_out}","gas_wei":"{gas}"}}"#,
+            at + 5,
+            intent(side, at, "exit:stop_loss")
+        )
+    }
+
+    #[test]
+    fn refusals_failures_and_a_write_off_are_told_apart() {
+        let lines = [
+            decision(10, Some("HighTax")),
+            fill("buy", 10, "rejected", (0, 0, 0)),
+            decision(20, None),
+            fill("buy", 20, "rejected", (0, 0, 0)),
+            decision(30, None),
+            fill("buy", 30, "failed_slippage", (100, 0, 3)),
+            decision(40, None),
+            fill("buy", 40, "filled", (100, 50, 3)),
+            // A reverted sell costs gas and keeps the position.
+            fill("sell", 50, "failed_slippage", (50, 0, 2)),
+            fill("sell", 60, "unsellable", (50, 0, 2)),
+            decision(DAY_MS, None),
+        ];
+        let mut ledger = Ledger::default();
+        lines.iter().for_each(|line| ledger.apply(line));
+
+        let verdicts: Vec<&Verdict> = ledger.decisions.iter().map(|d| &d.verdict).collect();
+        assert_eq!(
+            verdicts,
+            [
+                &Verdict::Refused("HighTax:unmeasured".into()),
+                &Verdict::Refused("unknown pair".into()),
+                &Verdict::Failed("failed_slippage".into()),
+                &Verdict::Bought,
+                &Verdict::Waiting,
+            ]
+        );
+        assert_eq!(ledger.decisions[3].chance, Some(0.8));
+        assert_eq!(ledger.decisions[3].expected_bnb, Some(0.001));
+        // -3 (failed buy) - 3 - 2 - 2 - 100: the failed buy's gas is in no trade.
+        assert_eq!(ledger.result_since(0), -110);
+        let [trade] = &ledger.trades[..] else {
+            panic!("one trade, got {:?}", ledger.trades);
+        };
+        assert_eq!(
+            (trade.result_wei, trade.outcome.as_str(), trade.sell.wei),
+            (-107, "unsellable", 0)
+        );
+    }
+
+    #[test]
+    fn absurd_times_and_amounts_in_a_log_do_not_panic() {
+        let huge = u64::MAX;
+        let lines = [
+            decision(i64::MIN, None),
+            fill("buy", i64::MIN, "filled", (huge, huge, huge)),
+            decision(1, None),
+            fill("buy", 1, "filled", (huge, huge, huge)),
+            fill("sell", 2, "filled", (huge, huge, huge)),
+        ];
+        let mut ledger = Ledger::default();
+        lines.iter().for_each(|line| ledger.apply(line));
+
+        ledger.result_since(i64::MIN);
+        ledger.by_day();
+    }
+
+    #[test]
+    fn a_line_with_no_end_makes_the_log_unreadable_until_it_is_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        // Sparse: zeros, and not one newline.
+        File::create(&path).unwrap().set_len(CALL_CAP + 1).unwrap();
+        let mut tail = AuditTail::default();
+
+        assert!(tail.read(&path).is_err());
+        assert_eq!((tail.endless, tail.offset), (Some(CALL_CAP + 1), 0));
+        // Not read again: even a newline written into it, at the same length, is not seen.
+        let mut file = File::options().write(true).open(&path).unwrap();
+        file.write_all(b"\n").unwrap();
+        assert!(tail.read(&path).is_err());
+
+        std::fs::write(&path, format!("{}\n", decision(1, None))).unwrap();
+        assert_eq!(tail.read(&path).unwrap().decisions.len(), 1);
+    }
+
+    #[test]
+    fn only_new_complete_lines_are_read_and_a_replaced_file_starts_over() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut tail = AuditTail::default();
+        assert!(tail.read(&path).is_err());
+
+        let (head, rest) = FIXTURE.split_at(FIXTURE.len() / 2);
+        std::fs::write(&path, head).unwrap();
+        let first = tail.read(&path).unwrap();
+        assert!(!head.ends_with('\n'), "the cut must fall inside a line");
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(rest.as_bytes()).unwrap();
+        let all = tail.read(&path).unwrap();
+
+        assert!(first.results.len() < all.results.len());
+        assert_eq!(*all, fixture());
+        assert_eq!(
+            *tail.read(&path).unwrap(),
+            fixture(),
+            "nothing is read twice"
+        );
+
+        // Another file under the same name, shorter or not.
+        let other = dir.path().join("new.jsonl");
+        std::fs::write(&other, format!("{}\n", decision(1, None))).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        let replaced = tail.read(&path).unwrap();
+        assert_eq!((replaced.decisions.len(), replaced.results.len()), (1, 0));
+    }
+}

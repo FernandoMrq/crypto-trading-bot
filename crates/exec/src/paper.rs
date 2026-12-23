@@ -24,6 +24,8 @@ use crate::live_feed::{Clock, Health};
 const DAY_MS: i64 = 86_400_000;
 const WEI_PER_BNB: u128 = 1_000_000_000_000_000_000;
 const STATUS_FILE: &str = "status.json";
+/// A status is under a kilobyte.
+const STATUS_CAP: u64 = 1 << 20;
 
 pub struct PaperOptions {
     pub run_id: String,
@@ -64,9 +66,9 @@ pub struct PaperStatus {
 impl PaperStatus {
     pub fn read(dir: &Path) -> Result<Self, String> {
         let path = dir.join(STATUS_FILE);
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let bytes = crate::files::read_regular(&path, STATUS_CAP)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn render(&self, now_ms: i64, kill_switch: bool) -> String {
@@ -99,6 +101,24 @@ impl PaperStatus {
             age(Some(self.updated_ms)),
         )
     }
+}
+
+/// The run under `dir` to show: a running one beats a stopped one; then the newest. Run
+/// folders are named `<start ms>-<strategy>`, but a wrong clock can put a stopped run in the
+/// future. A crashed run keeps saying `running`, so it also needs a status written close to
+/// `now_ms` (either direction: it may have crashed under a clock that was ahead).
+pub fn newest_run(dir: &Path, now_ms: i64) -> Option<PathBuf> {
+    const FRESH_MS: u64 = 10 * 60 * 1000;
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join(STATUS_FILE).is_file())
+        .max_by_key(|e| {
+            let running = PaperStatus::read(&e.path())
+                .is_ok_and(|s| s.state == "running" && s.updated_ms.abs_diff(now_ms) <= FRESH_MS);
+            (running, e.file_name())
+        })
+        .map(|e| e.path())
 }
 
 /// Signed wei as a BNB decimal string.

@@ -126,6 +126,21 @@ cargo run --release -p cryptobot -- resume
 cargo run --release -p cryptobot -- paper-compare --run-dir <data-dir>/paper/<run-id>
 ```
 
+## Desktop app
+
+`cryptobot-app` is a native window (interface in Portuguese) over the same data folder. Its
+health screen shows the two services, the age of the newest event, candle and token snapshot,
+free disk, the current paper run and model, and the last alerts. Its live screen replays the
+current run's `audit.jsonl`: day and accumulated results, buy decisions and why one was refused,
+closed trades with a price chart read from the store, and open positions. Its controls pause and
+resume buys (the `cryptobot stop` switch and its alert), start, stop and restart the `cryptobot-paper` service
+and restart the collector, and show why real money is locked; it cannot sign or enable live.
+Closing it stops nothing.
+
+```bash
+cargo run --release -p app                # honors CRYPTOBOT_DATA_DIR
+```
+
 ## History
 
 Before 2026-11 this repository held a .NET 6 WinForms bot. It was removed; git history keeps it.

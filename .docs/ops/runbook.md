@@ -73,9 +73,56 @@ value that differs from `config/`: `latency_blocks = 40`.
 - Decisions show up about 90 seconds after the fact (`--lag-secs 90`): a row stored later than
   that is dropped, so a longer collector outage loses rows for this run (restart it to replay). Fills are simulated at event time,
   so results are not affected.
-- A restart replays from the start into a new run folder: about 18 s per hour of data.
+- A restart replays from the start into a new run folder: about 10 s per hour of data (36 h took
+  6 min 17 s on 2026-12-23).
+- **Restarting while buys are paused empties the replay**: the run reads the switch as it is now,
+  so every buy of the replayed period is refused and the new run has no trades. `cryptobot resume`
+  first.
 - `paper-compare` needs the same `--config-dir` and `--model-dir` as the service.
 - It cannot show how the token's operator would react to a real buy.
+
+## Desktop app
+
+`cargo run --release -p app` (binary `cryptobot-app`). Besides showing health and the current run,
+it can do these things, and no others:
+
+| Where | Action | What it runs |
+|---|---|---|
+| Robô ao vivo, Controles | Pausar compras (one click) / Retomar compras (confirmed) | The `cryptobot stop` / `resume` switch: writes `<data-dir>/paper/kill_switch.json`, appends to `control.jsonl` and sends the same `kill_switch` alert, as `config/alerts.toml` of the repository says. |
+| Controles | Iniciar, Parar, Reiniciar robô (confirmed) | `systemctl --user start\|stop\|restart cryptobot-paper.service` |
+| Controles | Reiniciar coletor (confirmed) | `systemctl --user restart cryptobot-collect.service` |
+
+- **Pausar compras is the emergency stop**: never disabled, one click also with a confirmation
+  open ("Pausar compras agora"), and independent of the service actions and of what the window
+  has read. Without a reading the button pauses.
+- The outcome shown is read back from the switch or from `systemctl --user show`; a failed command
+  shows its error. A restart can take minutes (the unit waits for NTP, and stopping allows
+  120 s); after 500 s the window kills the `systemctl` it ran, which does not cancel what systemd
+  was asked to do. `systemctl show` and `df` get 10 s. A reading older than 30 s is announced on
+  every screen.
+- The window runs `/usr/bin/systemctl` and `/usr/bin/df`. Controles shows the data folder in use
+  (`CRYPTOBOT_DATA_DIR`, empty counts as unset); the service buttons always act on the real
+  units, and say so when the folder is not the default one.
+- Restarting the collector leaves a hole it fills from history, except token snapshots more than
+  2 minutes late. The running paper service never sees a row stored more than 90 s late: after a
+  longer stop, restart it too.
+- **Real money** is a locked switch with its requirements, read from the repository the binary was
+  built from (`config/`, `.docs/ops/live-enablement.md`), the data folder and the keystore's
+  existence. Nothing in the app can turn it on. The fill-error bound of the live gate is not listed.
+  - `config/verdict.json` is read as `{"decision": "go" | "no-go", "model_hash": "<sha256 of the
+    model.onnx>"}`, and `verdict_sha256` in `config/live.toml` must be the sha256 of that file;
+    anything else does not count.
+  - `config/live.toml` is checked with the rules of `crates/live/src/preflight.rs` (unknown or
+    missing keys, limits, chain, URLs, directories). The wallet needs a non-zero address and a
+    non-empty keystore file, which is not opened.
+  - Paper days and trades count runs with the same strategy, version, model, risk rule version and
+    order `config_hash` (`sim.toml` and the risk limits are not in any of these). A run counts
+    from the moment it started, so what it replayed does not. Days are the union of those periods;
+    a trade is one pair bought at one instant.
+  - The checklist line is never "ok": with a matching `checklist_sha256` and a signature it says
+    "não deu para conferir", because only `cryptobot live` can verify the signature.
+  - A log with a line longer than 32 MB, or that is not a regular file, makes the days and trades
+    lines "não deu para ler".
 
 ## Compare with replay
 

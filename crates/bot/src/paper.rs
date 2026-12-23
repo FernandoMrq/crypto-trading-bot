@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use bot_core::ContextConfig;
 use exec::{
     AlertKind, Alerter, AlertsConfig, KillSwitch, LiveFeed, LiveOptions, PaperOptions, PaperStatus,
-    SystemClock, run_paper, stall_monitor,
+    SystemClock, newest_run, run_paper, stall_monitor,
 };
 use sim::holdout::parse_time_ms;
 use sim::{ReplayFeed, ReplayOptions, SimConfig, read_window, risk_config_from_toml};
@@ -218,7 +218,7 @@ pub fn status(args: StatusArgs) -> Result<(), String> {
     let kill = KillSwitch::new(&dir);
     let run_dir = match args.run_dir {
         Some(d) => Some(d),
-        None => newest_run(&dir),
+        None => newest_run(&dir, now_ms()),
     };
     match run_dir.map(|d| PaperStatus::read(&d)) {
         Some(Ok(s)) => print!("{}", s.render(now_ms(), kill.is_set())),
@@ -234,25 +234,6 @@ pub fn status(args: StatusArgs) -> Result<(), String> {
         ),
     }
     Ok(())
-}
-
-/// A running run beats a stopped one; then the newest. Run folders are named
-/// `<start ms>-<strategy>`, but a wrong clock can put a stopped run in the future.
-/// A crashed run keeps saying `running`, so it also needs a status written close to now
-/// (either direction: it may have crashed under a clock that was ahead).
-fn newest_run(dir: &Path) -> Option<PathBuf> {
-    const FRESH_MS: u64 = 10 * 60 * 1000;
-    let now = now_ms();
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|e| e.path().join("status.json").is_file())
-        .max_by_key(|e| {
-            let running = PaperStatus::read(&e.path())
-                .is_ok_and(|s| s.state == "running" && s.updated_ms.abs_diff(now) <= FRESH_MS);
-            (running, e.file_name())
-        })
-        .map(|e| e.path())
 }
 
 pub fn stop(args: ControlArgs) -> Result<(), String> {

@@ -8,6 +8,7 @@ pub mod scan;
 pub mod tables;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -16,7 +17,8 @@ use sha2::{Digest, Sha256};
 
 pub use manifest::ManifestEntry;
 pub use raw::{SegmentId, SegmentMeta};
-pub use tables::StoreRow;
+pub use scan::scan_range_at;
+pub use tables::{PartCache, StoreRow, Tail, newest_available_at};
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 pub type NormalizeError = Box<dyn std::error::Error + Send + Sync>;
@@ -68,21 +70,32 @@ pub trait Normalizer {
     ) -> std::result::Result<NormalizedRows, NormalizeError>;
 }
 
+fn data_root(set: Option<OsString>, home: Option<OsString>) -> Result<PathBuf> {
+    let used = |value: Option<OsString>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
+    used(set)
+        .or_else(|| used(home).map(|home| home.join(".local/share/cryptobot")))
+        .ok_or(StoreError::NoDataRoot)
+}
+
 pub struct Store {
     root: PathBuf,
     manifest: Mutex<raw::Manifest>,
     keys: Mutex<tables::KeyIndex>,
-    ranges: Mutex<tables::PartRanges>,
+    ranges: PartCache,
 }
 
 impl Store {
-    /// `$CRYPTOBOT_DATA_DIR`, else `~/.local/share/cryptobot`.
+    /// `$CRYPTOBOT_DATA_DIR`, else `~/.local/share/cryptobot`. An empty variable is unset.
     pub fn default_root() -> Result<PathBuf> {
-        if let Some(dir) = std::env::var_os("CRYPTOBOT_DATA_DIR") {
-            return Ok(PathBuf::from(dir));
-        }
-        let home = std::env::var_os("HOME").ok_or(StoreError::NoDataRoot)?;
-        Ok(PathBuf::from(home).join(".local/share/cryptobot"))
+        data_root(
+            std::env::var_os("CRYPTOBOT_DATA_DIR"),
+            std::env::var_os("HOME"),
+        )
+    }
+
+    /// `~/.local/share/cryptobot`: the data folder of the installed services.
+    pub fn home_root() -> Option<PathBuf> {
+        data_root(None, std::env::var_os("HOME")).ok()
     }
 
     pub fn open(root: &Path) -> Result<Store> {
@@ -91,7 +104,7 @@ impl Store {
             root: root.to_path_buf(),
             manifest: Mutex::new(raw::Manifest::new(manifest::load(root, true)?)),
             keys: Mutex::new(tables::KeyIndex::new(tables::DEFAULT_LOADED_DATES)),
-            ranges: Mutex::default(),
+            ranges: PartCache::default(),
         })
     }
 
@@ -102,7 +115,7 @@ impl Store {
             root: root.to_path_buf(),
             manifest: Mutex::new(raw::Manifest::new(manifest::load(root, false)?)),
             keys: Mutex::new(tables::KeyIndex::new(tables::DEFAULT_LOADED_DATES)),
-            ranges: Mutex::default(),
+            ranges: PartCache::default(),
         })
     }
 
@@ -132,7 +145,7 @@ impl Store {
                 manifest::sync_dir(&self.root)?;
             }
             keys.sets.clear();
-            lock(&self.ranges).clear();
+            self.ranges.clear();
         }
         for entry in self.segments() {
             let bytes = self.read_raw(&entry.id())?;
@@ -171,4 +184,23 @@ impl Store {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn an_empty_data_variable_counts_as_unset() {
+        let root = |set: &str, home: &str| {
+            data_root(Some(set.into()), Some(home.into()))
+                .map(|p| p.display().to_string())
+                .ok()
+        };
+
+        assert_eq!(root("", "/h"), Some("/h/.local/share/cryptobot".into()));
+        assert_eq!(root("/elsewhere", "/h"), Some("/elsewhere".into()));
+        assert_eq!(root("", ""), None);
+    }
 }

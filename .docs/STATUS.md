@@ -1,8 +1,8 @@
 ---
 state: em andamento
-next_step: "Review the forward paper run (cryptobot-paper) from 2026-12-27 (5 full days and 30 closed trades); meanwhile build the desktop app"
+next_step: "Review the forward paper run (cryptobot-paper) from 2026-12-27 (5 full days and 30 closed trades); the desktop app now watches and controls it"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
-updated: 2026-12-22
+updated: 2026-12-23
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
 ---
@@ -20,6 +20,11 @@ Laya and strategy evaluations are recorded. Four plans run in order:
 2. `done/2026-11-28-faithful-replay-and-baselines.plan.md` — no-lookahead replay and baselines (done)
 3. `done/2026-12-21-strategy-study-laya-and-collector-unblock.plan.md` — collector quorum/delayed-sell fix, flow features, text sidecar, Laya/strategy evaluation (done; awaiting Rust-port decision)
 4. `2026-11-28-paper-and-live-execution.plan.md` — paper trading, wallet, gated live trading (pending)
+
+**Desktop app (2026-12-23):** `cryptobot-app` (`cargo run --release -p app`, in Portuguese) shows
+health, the current paper run with its trades and price charts, pauses and resumes buys, starts,
+stops and restarts `cryptobot-paper`, restarts the collector, and lists why real money is locked.
+It cannot sign, trade or enable live. Operation: `ops/runbook.md`.
 
 ## Latest verdicts (2026-12-21)
 
