@@ -152,3 +152,24 @@ top-one concentration (+9.61, -10.13; 3,292 trades). `top_one` predictions match
 exactly. All six net negative and lose in both halves; the best gross (+9.61) is still about half
 the ~19 bps round-trip cost. Every variant fails; the sealed 2024-01 to 2025-05 period stays
 closed, day trade stays off, and no more tuning is tried on 2022-2023.
+
+## Portfolio-aware hold test on the day-trade learner (2026-12-24, look 11): fail
+
+Protocol `daytrade-hold.md`, program `research/daytrade_hold.py`, result
+`daytrade-hold-results.md`. Re-tested the frozen `rank_objective` predictions with continuous
+positions: target equity/6 notional per leg, trade only the signed quantity delta at each 8 h
+open, pay 6 bps/side on traded notional (stress 11 bps/side), real funding, forced exits on
+missing exit opens (6), final liquidation. 1,646 slots, 79 weeks, 15,448 delta leg orders,
+mean turnover 1.147x equity/slot.
+
+| Cost | Gross + funding | Fees | Net bps/slot | 99.55% interval | Compounded | Worst dd | Pass |
+|---|---:|---:|---:|---|---:|---:|---|
+| Base 6 bps/side | +7.91 | 6.89 | **+1.02** | [-6.55, +8.41] | +8.41% | -49.19% | fail |
+| Stress 11 bps/side | +7.91 | 12.64 | **-4.73** | [-12.35, +2.77] | -57.91% | -70.27% | fail |
+
+Delta rebalancing recovered about 5 bps versus the old full round-trip simulation (-4.09 net at
+6 bps/side) and beats the matched random control (97.5th percentile -5.18 bps), but fails the
+99.55% lower bound, 2023 (mean -0.51 bps/slot, compounded -10.82%), stress and the -40%
+drawdown limit. Per protocol the day-trade line retires, the sealed period 2024-01 to 2025-05
+stays closed, no more tuning is done on 2022-2023, and no order-book recorder is started from
+this branch.

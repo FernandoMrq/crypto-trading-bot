@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Follow the Tendência do Bitcoin robot in paper ('in test', installed and running); day trade stays off until a pre-registered test passes; pending app backlog: job-runner, simulate-view, retrain-pipeline, training-view, install-app"
+next_step: "Follow the Tendência do Bitcoin robot in paper ('in test', installed and running); day-trade line retired after the pre-registered hold test (look 11) failed and no more tuning is done on 2022-2023; pending app backlog: job-runner, simulate-view, retrain-pipeline, training-view, install-app"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-24
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
@@ -33,12 +33,17 @@ running on paper money with 1,000 USDT; it follows the daily BTC trend rule and 
 "Em teste"/"Sem vantagem comprovada". The new-coin run stays paused and
 `cryptobot-paper.service` is inactive. Todas as estratégias and Day trade have no runtime: the
 daily learner did not beat its control; the 30-futures 8-hour learner lost 13.75 bps per trade
-after costs (`.docs/research/daytrade-futures-ml-results.md`) and a pre-registered six-variant
+after costs (`.docs/research/daytrade-futures-ml-results.md`), a pre-registered six-variant
 optimization round (small/depth-2 trees, ranking objective, regime and tier mixture of experts,
-top-one) also failed all marks, and a fee-checked confidence-filter round (actual taker fee
-5 bps/side + 1 bp slippage) also failed all marks
-(`.docs/research/daytrade-experts-results.md`, `.docs/research/daytrade-round2-results.md`), so
-day trade stays off. The period 2024-01 to 2025-05 remains sealed.
+top-one) also failed all marks, a fee-checked confidence-filter round (actual taker fee
+5 bps/side + 1 bp slippage) also failed all marks, and the final pre-registered portfolio-aware
+hold test (look 11) also failed:
+`rank_objective` net +1.02 bps/slot at 6 bps/side, 99.55% interval [-6.55, +8.41], 2023 negative
+(-0.51 bps/slot, -10.82%), stress -4.73 bps/slot, worst drawdown -49.19%
+(`.docs/research/daytrade-experts-results.md`,
+`.docs/research/daytrade-round2-results.md`, `.docs/research/daytrade-hold-results.md`). Per the
+protocol the day-trade line retires and day trade stays off; no more tuning on 2022-2023 and no
+order-book recorder is started from this branch. The period 2024-01 to 2025-05 remains sealed.
 
 ## Latest verdicts (2026-12-21)
 
