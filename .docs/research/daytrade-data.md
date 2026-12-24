@@ -33,3 +33,30 @@ inside the available storage and to measure bytes/day before fixing retention. A
 feature or strategy test on this new data needs its own pre-registered protocol; this
 recorder does not open the sealed 2024-2025 period, does not touch the failed 2022-2023
 line and does not authorize real money.
+
+## Forward futures pipeline and venue check (2026-12-24)
+
+While the 24 h measurement runs, parallel workers added three reviewed pieces in this project:
+
+- `research/futures_reader.py` + 12 tests: read-only streaming reader and integrity summary for
+  the recorder's `.jsonl.zst` files (concatenated frames, live unterminated tails, bad lines,
+  hour coverage, latency, clearly labelled bytes/day projection). Partial ~7.1 h read:
+  238,741,213 compressed bytes / 1.78 GB uncompressed / 5.6 M records, linear projection
+  ~805 MB/day compressed (~6.0 GB/day uncompressed), latency mean 142.3 ms (p95 146 ms),
+  0 bad lines/frames, 32 open live tail frames, only expected empty liquidation hours.
+- `research/futures_features.py` + 10 tests: causal UTC-ms feature grid (no lookahead, explicit
+  staleness ages) with 28 features for book (mid/spread/microprice/top-5/top-10 and
+  depth-weighted imbalance), aggTrade flow (notional, imbalance, VWAP), mark/funding basis and
+  priced liquidations. Live schema verified: `depth10@100ms` sends full top-10 replacement
+  snapshots despite `e=depthUpdate`; `m=False` is a taker buy; mark `r` is funding and `T` is
+  next funding time.
+- `.docs/research/venue-eligibility.md`: Binance Brazil does not offer derivatives to Brazil
+  residents (self-initiated ADGM international account is uncertain/outside CVM/BCB); Bybit and
+  OKX derivatives are restricted for Brazil; Hyperliquid does not list Brazil as restricted but
+  is unlicensed/non-custodial; B3 BIT futures are a regulated domestic fallback. Written venue
+  confirmation and Brazilian legal/tax counsel are prerequisites before any real money.
+- App `job-runner` slice (`crates/app/src/jobs.rs`, `372b130`): typed replay jobs run as
+  transient systemd user services with progress/log, cgroup cancel and a 40 GB disk guard; app
+  tests 120 passed, 1 ignored, clippy clean.
+
+No new model, no feature/strategy result, no sealed period access, and no real-money change.

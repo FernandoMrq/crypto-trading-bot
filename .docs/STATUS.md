@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Wait for the 24 h futures recorder measurement in /mnt/dados/cryptobot/futures, review size/gaps, then fix retention; follow Tendência do Bitcoin in paper ('in test', installed and running); pending app backlog: job-runner, simulate-view, retrain-pipeline, training-view, install-app"
+next_step: "Wait for the 24 h futures recorder measurement in /mnt/dados/cryptobot/futures (~2026-12-25 11:15 -03), review size/gaps, then fix retention; follow Tendência do Bitcoin in paper ('in test', installed and running); pending app backlog: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-24
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
@@ -24,7 +24,12 @@ Laya and strategy evaluations are recorded. Four plans run in order:
 **Desktop app (2026-12-23):** `cryptobot-app` (`cargo run --release -p app`, in Portuguese) shows
 health, the current paper run with its trades and price charts, pauses and resumes buys, starts,
 stops and restarts `cryptobot-paper`, restarts the collector, and lists why real money is locked.
-It cannot sign, trade or enable live. Operation: `ops/runbook.md`.
+It cannot sign, trade or enable live. Operation: `ops/runbook.md`. On 2026-12-24 it gained the
+**Trabalhos** screen (`crates/app/src/jobs.rs`): it starts a typed last-day `filtered_new_pair`
+replay as a transient systemd user service (`Nice=10`, `MemoryMax=2G`) that survives closing the
+window, shows progress/log tail, cancels the whole cgroup after confirmation, and refuses with
+under 40 GB free or another heavy job running. `cargo test -p app`: 120 passed, 1 ignored; clippy
+clean.
 
 **Several robots and the candle robot (2026-12-23):** the first screen is **Robôs**, with one card
 per robot (Moedas novas, Tendência do Bitcoin, Todas as estratégias, Day trade) and a switch and
@@ -55,7 +60,17 @@ price/funding every 1 s and liquidations filtered to the universe, compressed wi
 hourly files with local receive-ms prefix. It is a single 24 h size/gap measurement
 (`--duration-sec 86400`) with a 50 GB free-space guard; status is in
 `/mnt/dados/cryptobot/futures/status.json`. No new model, no retention set and no sealed data;
-REST open-interest/long-short polling waits for this measurement review.
+REST open-interest/long-short polling waits for this measurement review. On 2026-12-24 the
+read-only reader/integrity tool `research/futures_reader.py` and causal order-flow features
+`research/futures_features.py` (28 columns, 10 tests) landed. A partial ~7.1 h read found
+238,741,213 compressed bytes / 1.78 GB uncompressed / 5.6 M records, a linear projection of
+~805 MB/day compressed (~6.0 GB/day uncompressed), mean receive latency ~142 ms (p95 ~146 ms),
+0 bad lines/frames and 32 live open tail frames. Depth payloads are full top-10 replacement
+snapshots despite the `depthUpdate` name; `aggTrade.m=False` is a taker buy. Venue check:
+`.docs/research/venue-eligibility.md` records that Binance Brazil/Bybit/OKX restrict derivatives
+for Brazilian residents, Hyperliquid is not restricted in its terms but is unlicensed and
+non-custodial, and B3 BIT futures are a regulated domestic fallback; written venue confirmation
+and Brazilian legal/tax counsel are required before any real money.
 
 ## Latest verdicts (2026-12-21)
 
