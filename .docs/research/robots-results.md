@@ -116,6 +116,31 @@ published 2019-2023 numbers. Intervals of 97.5%.
 - Every one of the 20,831 kept futures files was downloaded and verified. These months are now used up for these ideas.
 - No day-trade rule has passed any test so far.
 
+## Fee check and confidence filter on the day-trade learner (2026-12-24): all four fail
+
+Protocol `daytrade-round2.md`, program `research/daytrade_round2.py`, result
+`daytrade-round2-results.md`. Binance USD-M VIP 0 fees are 2 bps maker / 5 bps taker per side
+(1.8 / 4.5 with the 10% BNB discount). The old 8/11 bps/side were 5 bps taker fee plus 3/6 bps
+assumed slippage. Re-scored at the fee alone (5 bps/side, zero slippage), all six prior variants
+still lose (`top_one` -1.24, `rank_objective` -2.09 bps/trade); maker 2 bps/side would give
+positive means for some but assumes fills and is not proven.
+
+Four pre-registered confidence-filter variants on frozen predictions (top-half/top-quarter
+predicted spread within each quarter; base cost 6 bps/side = 5 bps taker + 1 bp slippage; 99.5%
+intervals for 10 looks):
+
+| Variant | Trades | Gross bps | Net @6/side | 2022-H2 / 2023 | Worst dd | Pass |
+|---|---:|---:|---:|---|---:|---|
+| rank_quarter | 2,262 | +5.86 | -4.39 | -3.33 / -4.84 | -35.5% | fail |
+| rank_half | 4,482 | +9.42 | -0.96 | +2.69 / -2.74 | -51.5% | fail |
+| base_quarter | 3,042 | +5.75 | -7.94 | -5.51 / -8.95 | -38.3% | fail |
+| base_top1_half | 1,688 | +15.97 | +2.94 | -12.28 / +10.18 | -43.2% | fail |
+
+`base_top1_half` (baseline 1 long + 1 short, only top-half predicted spread, trimmed +8.13) is the
+first positive-mean variant at corrected taker cost, but fails the 99.5% lower bound
+[-22.03, +26.76], two halves, stress (-32.03 bps) and drawdown (-43.2%). All four fail; the
+sealed 2024-01 to 2025-05 period stays closed and day trade stays off.
+
 ## Optimization round on the 30-futures day-trade learner (2026-12-23): all six fail
 
 Program `research/daytrade_experts.py`, protocol `daytrade-experts.md`, result

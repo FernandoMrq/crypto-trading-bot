@@ -1,5 +1,9 @@
 # Day-trade learner, optimization round: result (2026-12-23)
 
+Fee note (2026-12-24): the 8/11 bps per side used here were 5 bps Binance taker fee plus 3/6 bps
+assumed slippage, not the Binance fee alone. Fee check and a new confidence-filter round are in
+`daytrade-round2-results.md`.
+
 Protocol written before running: `daytrade-experts.md`. Program: `research/daytrade_experts.py`;
 tests: `research/tests/test_daytrade_experts.py` and `research/tests/test_daytrade_futures.py`.
 Development on the same 2022-07-01 to 2023-12-31 walk-forward as the first learner. Six variants,

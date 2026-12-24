@@ -2,7 +2,7 @@
 state: em andamento
 next_step: "Follow the Tendência do Bitcoin robot in paper ('in test', installed and running); day trade stays off until a pre-registered test passes; pending app backlog: job-runner, simulate-view, retrain-pipeline, training-view, install-app"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
-updated: 2026-12-23
+updated: 2026-12-24
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
 ---
@@ -35,8 +35,10 @@ running on paper money with 1,000 USDT; it follows the daily BTC trend rule and 
 daily learner did not beat its control; the 30-futures 8-hour learner lost 13.75 bps per trade
 after costs (`.docs/research/daytrade-futures-ml-results.md`) and a pre-registered six-variant
 optimization round (small/depth-2 trees, ranking objective, regime and tier mixture of experts,
-top-one) also failed all marks (`.docs/research/daytrade-experts-results.md`), so day trade stays
-off. The period 2024-01 to 2025-05 remains sealed.
+top-one) also failed all marks, and a fee-checked confidence-filter round (actual taker fee
+5 bps/side + 1 bp slippage) also failed all marks
+(`.docs/research/daytrade-experts-results.md`, `.docs/research/daytrade-round2-results.md`), so
+day trade stays off. The period 2024-01 to 2025-05 remains sealed.
 
 ## Latest verdicts (2026-12-21)
 
