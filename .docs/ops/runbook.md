@@ -152,6 +152,8 @@ it can do these things, and no others:
 | Robôs | Switch off → Desligar o serviço | `systemctl --user disable --now <unit>` |
 | Robôs | Switch off → Pausar (não abre novas posições) | Moedas novas: the `cryptobot stop` switch. Candle robots: a line in their `control.jsonl`. |
 | A candle robot → Ajustes | Pausar, Retomar (confirmed), Zerar e recomeçar (confirmed) | A line in `<data-dir>/robots/<id>/control.jsonl` |
+| Trabalhos | Rodar replay do último dia | `systemd-run --user` transient service `cryptobot-job-<name>.service` (`Nice=10`, `MemoryMax=2G`) running `cryptobot replay` for the last closed UTC day (`filtered_new_pair`, `--progress`), writing `<data-dir>/runs`. It keeps running after the window closes. |
+| Trabalhos | Cancelar trabalho (confirmed) | `systemctl --user stop cryptobot-job-<name>.service`, which stops the whole job cgroup. |
 
 - **Pausar compras is the emergency stop**: never disabled, one click also with a confirmation
   open ("Pausar compras agora"), and independent of the service actions and of what the window
@@ -161,9 +163,15 @@ it can do these things, and no others:
   120 s); after 500 s the window kills the `systemctl` it ran, which does not cancel what systemd
   was asked to do. `systemctl show` and `df` get 10 s. A reading older than 30 s is announced on
   every screen.
-- The window runs `/usr/bin/systemctl` and `/usr/bin/df`. Controles shows the data folder in use
-  (`CRYPTOBOT_DATA_DIR`, empty counts as unset); the service buttons always act on the real
-  units, and say so when the folder is not the default one.
+- The window runs `/usr/bin/systemctl`, `/usr/bin/systemd-run` and `/usr/bin/df`. Controles shows
+  the data folder in use (`CRYPTOBOT_DATA_DIR`, empty counts as unset); the service buttons always
+  act on the real units, and say so when the folder is not the default one.
+- **Trabalhos** keeps each job in `<data-dir>/jobs/<name>/`: `job.json` (typed command and unit),
+  `job.log` (last lines shown with **Ver registro**) and `progress.json` (last `--progress` line).
+  Closing and reopening the window finds running and finished jobs again; a job whose process
+  ends without the final progress line or with a systemd failure is shown as **Falhou** with the
+  result and last log line. Starting refuses with less than 40 GB free or while another heavy
+  job is running, and says why.
 - Restarting the collector leaves a hole it fills from history, except token snapshots more than
   2 minutes late. The running paper service never sees a row stored more than 90 s late: after a
   longer stop, restart it too.

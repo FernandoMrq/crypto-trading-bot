@@ -7,6 +7,7 @@ use chrono::{DateTime, Local};
 use exec::PaperStatus;
 
 use crate::audit::Ledger;
+use crate::jobs;
 use crate::live_gate::Requirement;
 use crate::money::Amounts;
 use crate::robots;
@@ -130,6 +131,8 @@ pub struct Snapshot {
     pub gate: Vec<Requirement>,
     /// The robots' units and what the candle robots wrote.
     pub robots: Arc<robots::Reading>,
+    /// The long jobs in `<data-dir>/jobs/`.
+    pub jobs: jobs::Reading,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -664,6 +667,7 @@ pub mod tests {
             proof: None,
             gate: Vec::new(),
             robots: Arc::default(),
+            jobs: jobs::Reading::default(),
         }
     }
 

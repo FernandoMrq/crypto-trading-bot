@@ -6,6 +6,7 @@ mod candles;
 mod controls;
 mod detail;
 mod health;
+mod jobs;
 mod live_gate;
 mod money;
 mod monitor;
@@ -69,6 +70,7 @@ enum Screen {
     /// The run of new coins, opened from its card.
     Live,
     Controls,
+    Jobs,
 }
 
 /// What the user chose; everything else on screen comes from the last reading.
@@ -77,6 +79,7 @@ struct View {
     screen: Screen,
     live: monitor::View,
     controls: controls::View,
+    jobs: jobs::View,
     robot: robots_screen::View,
     /// What the user asked amounts to be in; lost when the window closes.
     currency: Currency,
@@ -182,6 +185,27 @@ fn action_worker<S: System + Send + 'static>(
     (actions, outcomes)
 }
 
+/// A thread that runs the job actions one at a time, so a slow `systemctl` never freezes a
+/// frame and closing the window writes nothing of its own.
+fn job_worker<S: System + Send + 'static>(
+    system: S,
+    wake: Sender<()>,
+    ctx: egui::Context,
+    config: jobs::Config,
+) -> (Sender<jobs::Action>, Receiver<jobs::Outcome>) {
+    let (actions, inbox) = mpsc::channel::<jobs::Action>();
+    let (done, outcomes) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(action) = inbox.recv() {
+            let outcome = jobs::perform(&system, &config, action);
+            let _ = done.send(outcome);
+            let _ = wake.send(());
+            ctx.request_repaint();
+        }
+    });
+    (actions, outcomes)
+}
+
 type ChartSlot = Arc<Mutex<Option<Arc<Chart>>>>;
 
 /// A thread that reads one trade's prices when asked, and another that then looks up the
@@ -255,6 +279,8 @@ struct App {
     wake: Sender<()>,
     actions: Sender<Action>,
     outcomes: Receiver<Outcome>,
+    job_actions: Sender<jobs::Action>,
+    job_outcomes: Receiver<jobs::Outcome>,
     last_frame: Instant,
     view: View,
 }
@@ -269,11 +295,16 @@ impl App {
         let root = files.data.clone();
         let paper = root.join("paper");
         let stop = StopFlag::new(&root, &files.repo);
+        let job_config = jobs::Config::beside_app(root.clone(), files.repo.clone());
         let view = View {
             controls: controls::View {
                 data: root.clone(),
                 other_data: Store::home_root().is_none_or(|home| home != root),
                 ..controls::View::default()
+            },
+            jobs: jobs::View {
+                config: job_config.clone(),
+                ..jobs::View::default()
             },
             ..View::default()
         };
@@ -281,7 +312,8 @@ impl App {
         let reader = system::Reader::new(system.clone(), files);
         let wake = reader_thread(reader, Arc::clone(&latest));
         let chart = Arc::default();
-        let (actions, outcomes) = action_worker(system, wake.clone(), ctx.clone());
+        let (actions, outcomes) = action_worker(system.clone(), wake.clone(), ctx.clone());
+        let (job_actions, job_outcomes) = job_worker(system, wake.clone(), ctx.clone(), job_config);
         let requests = chart_loader(root, Arc::clone(&chart), ctx);
         Self {
             latest,
@@ -292,6 +324,8 @@ impl App {
             wake,
             actions,
             outcomes,
+            job_actions,
+            job_outcomes,
             last_frame: Instant::now(),
             view,
         }
@@ -302,6 +336,9 @@ impl App {
         while let Ok(outcome) = self.outcomes.try_recv() {
             self.view.controls.busy = None;
             self.view.controls.outcome = Some(outcome);
+        }
+        while let Ok(outcome) = self.job_outcomes.try_recv() {
+            self.view.jobs.finish(outcome);
         }
         let mut snapshot = self
             .latest
@@ -373,6 +410,9 @@ impl App {
             }
             let _ = self.wake.send(());
             ui.ctx().request_repaint();
+        }
+        for action in std::mem::take(&mut self.view.jobs.requests) {
+            let _ = self.job_actions.send(action);
         }
     }
 
@@ -497,6 +537,11 @@ fn draw(
                     controls::screen(ui, snapshot, &mut view.controls, now_ms);
                 });
             }
+            Screen::Jobs => {
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    jobs::screen(ui, snapshot, &mut view.jobs, now_ms);
+                });
+            }
         });
     controls::confirm(ui.ctx(), snapshot, &mut view.controls, now_ms);
 }
@@ -523,6 +568,7 @@ fn navigation(ui: &mut Ui, screen: &mut Screen) {
         (Screen::Robots, "Robôs", robots),
         (Screen::Health, "Saúde", *screen == Screen::Health),
         (Screen::Controls, "Controles", *screen == Screen::Controls),
+        (Screen::Jobs, "Trabalhos", *screen == Screen::Jobs),
     ] {
         if ui.add(item(label).selected(here)).clicked() {
             *screen = target;
@@ -1279,6 +1325,142 @@ mod tests {
             );
         harness.run();
         harness
+    }
+
+    fn jobs_view(data: &Path) -> View {
+        View {
+            screen: Screen::Jobs,
+            jobs: jobs::View {
+                config: jobs::Config::new(
+                    data.join("data"),
+                    data.join("repo"),
+                    data.join("bin/cryptobot"),
+                ),
+                ..jobs::View::default()
+            },
+            ..View::default()
+        }
+    }
+
+    fn jobs_screen(snapshot: Snapshot, view: View) -> Harness<'static, View> {
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 800.0))
+            .build_ui_state(
+                move |ui, view| draw(ui, Some(&snapshot), view, None, NOW),
+                view,
+            );
+        harness.run();
+        harness
+    }
+
+    fn job_meta(name: &str, started_ms: i64) -> jobs::JobMeta {
+        jobs::JobMeta {
+            name: name.into(),
+            unit: jobs::unit_for(name),
+            started_ms,
+            command: jobs::JobCommand::Replay(jobs::ReplayJob {
+                strategy: jobs::Strategy::FilteredNewPair,
+                from: jobs::Day::parse("2026-12-23").unwrap(),
+                to: jobs::Day::parse("2026-12-24").unwrap(),
+                data_dir: PathBuf::from("/tmp/data"),
+                config_dir: PathBuf::from("/tmp/config"),
+                runs_dir: PathBuf::from("/tmp/runs"),
+                latency: None,
+                model_dir: None,
+                no_risk: false,
+            }),
+            cancelled_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_jobs_screen_shows_progress_log_failure_and_cancels_with_confirmation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut snapshot = healthy();
+        snapshot.jobs = jobs::Reading {
+            jobs: vec![
+                jobs::Job {
+                    meta: job_meta("replay-10", NOW - 120_000),
+                    state: jobs::JobState::Running,
+                    progress: Some(jobs::Progress {
+                        step: 1,
+                        steps: 1,
+                        done: 3,
+                        total: 24,
+                    }),
+                    log_tail: vec!["erro ainda rodando".into()],
+                    log_error: None,
+                },
+                jobs::Job {
+                    meta: job_meta("replay-20", NOW - 600_000),
+                    state: jobs::JobState::Failed(
+                        "O serviço falhou (exit-code). Última linha: fatal: store missing".into(),
+                    ),
+                    progress: None,
+                    log_tail: vec!["fatal: store missing".into()],
+                    log_error: None,
+                },
+            ],
+        };
+        let mut screen = jobs_screen(snapshot, jobs_view(dir.path()));
+
+        screen.get_by_label("Trabalhos");
+        assert_eq!(
+            screen
+                .query_all_by_label("Replay de 2026-12-23 a 2026-12-24 (filtered_new_pair)")
+                .count(),
+            2
+        );
+        screen.get_by_label("Em andamento");
+        screen.get_by_label("Progresso: 3 de 24 · 12%");
+        screen.get_by_label_contains("O serviço falhou (exit-code)");
+        // Only the running job offers cancellation.
+        assert_eq!(screen.query_all_by_label("Cancelar trabalho").count(), 1);
+        screen
+            .get_all_by_label("Ver registro")
+            .next()
+            .unwrap()
+            .click();
+        screen.run();
+        screen.get_by_label("erro ainda rodando");
+
+        screen.get_by_label("Cancelar trabalho").click();
+        screen.run();
+        screen.get_by_label("Cancelar o trabalho?");
+        screen.get_by_label("Confirmar").click();
+        screen.run();
+        let requests = &screen.state().jobs.requests;
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(
+            &requests[0],
+            jobs::Action::Cancel { name, now_ms }
+                if name == "replay-10" && *now_ms == NOW
+        ));
+        assert!(screen.state().jobs.busy.is_some());
+        assert_eq!(screen.state().jobs.confirm, None);
+    }
+
+    #[test]
+    fn the_jobs_screen_queues_a_typed_replay_of_the_last_closed_day() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = jobs_screen(healthy(), jobs_view(dir.path()));
+
+        screen.get_by_label("Rodar replay do último dia").click();
+        screen.run();
+
+        let requests = &screen.state().jobs.requests;
+        assert_eq!(requests.len(), 1);
+        let jobs::Action::Start { command, now_ms } = &requests[0] else {
+            panic!("expected a start: {requests:?}");
+        };
+        assert_eq!(*now_ms, NOW);
+        let jobs::JobCommand::Replay(replay) = command;
+        assert_eq!(replay.strategy, jobs::Strategy::FilteredNewPair);
+        assert!(replay.from < replay.to);
+        assert_eq!(replay.data_dir, dir.path().join("data"));
+        assert_eq!(replay.config_dir, dir.path().join("repo/config"));
+        assert_eq!(replay.runs_dir, dir.path().join("data/runs"));
+        assert!(screen.state().jobs.busy.is_some());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use store::{PartCache, Tail, newest_available_at, scan_range_at};
 
 use crate::audit::{AuditTail, Ledger, read_real};
 use crate::health::{AlertLine, Disk, Pace, Service, Snapshot};
+use crate::jobs;
 use crate::live_gate::{self, Files};
 use crate::money::{self, Amounts, PRICE_MAX_AGE_MS, Prices, Start};
 use crate::robots::{self, ROBOTS};
@@ -217,7 +218,8 @@ impl<S: System> Reader<S> {
             paper: paper_unit,
             amounts,
             book,
-            disk: self.disk(),
+            disk: disk(&self.system, &self.files.data),
+            jobs: jobs::read(&self.system, &root),
             buys_paused: KillSwitch::new(&paper).is_set(),
             // `cryptobot stop` and `resume` write beside the runs, the run inside its folder.
             alerts: run_dir.and_then(|run| alerts(&[run, paper])),
@@ -385,21 +387,22 @@ impl<S: System> Reader<S> {
         history.complete = true;
         first
     }
+}
 
-    fn disk(&self) -> Option<Disk> {
-        let args = [
-            OsStr::new("-B1"),
-            OsStr::new("--output=avail,size"),
-            OsStr::new("--"),
-            self.files.data.as_os_str(),
-        ];
-        let text = self.system.output(DF, &args, READ_LIMIT).ok()?;
-        let mut numbers = text.lines().nth(1)?.split_whitespace();
-        Some(Disk {
-            free: numbers.next()?.parse().ok()?,
-            total: numbers.next()?.parse().ok()?,
-        })
-    }
+/// Free and total bytes of the file system holding `path`, from `df`.
+pub fn disk<S: System>(system: &S, path: &Path) -> Option<Disk> {
+    let args = [
+        OsStr::new("-B1"),
+        OsStr::new("--output=avail,size"),
+        OsStr::new("--"),
+        path.as_os_str(),
+    ];
+    let text = system.output(DF, &args, READ_LIMIT).ok()?;
+    let mut numbers = text.lines().nth(1)?.split_whitespace();
+    Some(Disk {
+        free: numbers.next()?.parse().ok()?,
+        total: numbers.next()?.parse().ok()?,
+    })
 }
 
 /// The log's total of the day is not the one in the status.
