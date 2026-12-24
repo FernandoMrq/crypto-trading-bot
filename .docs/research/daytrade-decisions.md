@@ -190,3 +190,29 @@ in order: (1) leave the day-trade robot off and keep the daily BTC trend robot i
 (2) if day trade continues, the missing input is order-flow/book data that does not exist for free
 historically, so record it live and pre-register a forward test; (3) do not search more variants on
 the same years, because that is what would make the result overfitted ("viciado").
+
+## Optimization round after the first learner (2026-12-23): all six fail
+
+The user asked to train the day-trade robot further, tune trees by hand and try fast-router
+specialist robots (mixture of experts). Protocol `daytrade-experts.md` fixed six variants and
+their pass mark before running; program `research/daytrade_experts.py`; full result
+`daytrade-experts-results.md`. Same 2022-07 to 2023-12 development walk-forward, six looks
+(99.17% intervals), 8/11 bps per side plus real funding, 1,646 slots, 79 weeks.
+
+| Variant | Gross bps | Net bps | 99.17% interval | Worst quarter | Verdict |
+|---|---:|---:|---|---:|---|
+| small_trees (8 leaves, depth 4) | +5.74 | -14.87 | [-22.18, -8.03] | 2022-10 -17.1 | fail |
+| shallow_trees (4 leaves, depth 2) | +1.77 | -18.86 | [-26.23, -11.38] | 2022-07 -23.0 | fail |
+| rank_objective (lambdarank quintiles) | +6.49 | -10.97 | [-17.97, -4.05] | 2023-01 -24.9 | fail |
+| moe_regime (4 experts, 2-bit regime router) | +7.24 | -12.78 | [-19.78, -6.21] | 2022-07 -19.2 | fail |
+| moe_tier (2 experts, coin cost-tier router) | +0.74 | -19.41 | [-26.73, -11.78] | 2023-10 -33.0 | fail |
+| top_one (baseline predictions, 1 long + 1 short) | +9.61 | -10.13 | [-23.58, +2.55] | 2022-10 -13.1 | fail |
+
+`top_one` reproduces the baseline predictions exactly (3,292 trades, 2 per slot) and was the best
+variant on gross and net, but still loses after the ~18.9 bps round-trip cost; best gross +9.61
+is far below break-even. Across all six, both long and short legs lose after costs. All variants
+are negative in both halves; all quarters are negative except one positive quarter for `moe_tier`
+(2022-Q4 +5.3 bps). Worst drawdowns -87.9% to -96.4%. No variant passes; the sealed period
+2024-01 to 2025-05 was not opened and the day-trade robot stays off. No further tree or feature
+tuning on 2022-2023; next honest levers are a conservative maker/limit fill-cost simulation or
+new order-flow/book data recorded live, each under a new pre-registered protocol.

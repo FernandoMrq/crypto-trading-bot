@@ -32,9 +32,11 @@ file-based pause/reset for the candle robots. `cryptobot-robot@trend.service` is
 running on paper money with 1,000 USDT; it follows the daily BTC trend rule and is marked
 "Em teste"/"Sem vantagem comprovada". The new-coin run stays paused and
 `cryptobot-paper.service` is inactive. Todas as estratégias and Day trade have no runtime: the
-daily learner did not beat its control and the 30-futures 8-hour learner lost 13.75 bps per trade
-after costs (`.docs/research/daytrade-futures-ml-results.md`), so day trade stays off. The period
-2024-01 to 2025-05 remains sealed.
+daily learner did not beat its control; the 30-futures 8-hour learner lost 13.75 bps per trade
+after costs (`.docs/research/daytrade-futures-ml-results.md`) and a pre-registered six-variant
+optimization round (small/depth-2 trees, ranking objective, regime and tier mixture of experts,
+top-one) also failed all marks (`.docs/research/daytrade-experts-results.md`), so day trade stays
+off. The period 2024-01 to 2025-05 remains sealed.
 
 ## Latest verdicts (2026-12-21)
 

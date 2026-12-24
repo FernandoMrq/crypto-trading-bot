@@ -114,6 +114,27 @@ def test_trade_slots_ranks_and_charges_costs_and_funding():
     assert slot0["net"].mean() == pytest.approx(expected)
 
 
+def test_trade_slots_one_leg_picks_the_extremes():
+    ds, pred = make_mini_ds()
+    trades = d.trade_slots(ds, pred, 0, legs=1)
+    slot0 = trades[trades["hour"] == 0]
+    assert len(slot0) == 2
+    assert int(slot0[slot0["side"] == 1][0]["sym"]) == 7
+    assert int(slot0[slot0["side"] == -1][0]["sym"]) == 0
+    row = slot0[slot0["side"] == 1][0]
+    assert row["net"] == pytest.approx(0.10 - 0.001 - 2 * 0.0008)
+
+
+def test_random_control_one_leg_on_flat_prices():
+    ds, _ = make_mini_ds()
+    ds["exit_raw"][:] = 100.0
+    trades = np.zeros(17, dtype=[("hour", "i4")])
+    trades["hour"] = np.arange(17)
+    control = d.random_control(ds, trades, draws=25, legs=1)
+    # one long and one short: funding cancels and only the round-trip cost remains
+    assert control == pytest.approx(np.full(25, -2 * 0.0008))
+
+
 def test_forced_exit_and_missing_entry():
     ds, pred = make_mini_ds()
     ds["exit_raw"][0, 7] = np.nan

@@ -581,10 +581,11 @@ def predict_quarter(ds: dict, model: lgb.LGBMRegressor, start: int, end: int) ->
     return out
 
 
-def trade_slots(ds: dict, pred: np.ndarray, start: int) -> np.ndarray:
+def trade_slots(ds: dict, pred: np.ndarray, start: int, legs: int = 3) -> np.ndarray:
     """Trades at 00/08/16 UTC: rows [hour, symbol, side, gross, funding, cost, net, pred].
 
-    ``pred`` covers hours ``start..start+len(pred)``.
+    ``pred`` covers hours ``start..start+len(pred)``. ``legs`` is the number of longs and
+    the number of shorts in every slot.
     """
     out = []
     for local in range(len(pred)):
@@ -594,10 +595,10 @@ def trade_slots(ds: dict, pred: np.ndarray, start: int) -> np.ndarray:
         p = pred[local]
         allowed = ds["allowed"][h] & np.isfinite(p)
         idx = np.flatnonzero(allowed)
-        if len(idx) < 6:
+        if len(idx) < 2 * legs:
             continue
         order = idx[np.argsort(p[idx], kind="stable")]
-        longs, shorts = order[-3:], order[:3]
+        longs, shorts = order[-legs:], order[:legs]
         for sym_i, side in [(j, 1) for j in longs] + [(j, -1) for j in shorts]:
             entry = ds["entry"][h, sym_i]
             if not np.isfinite(entry) or entry <= 0:
@@ -753,8 +754,11 @@ def walk_forward(ds: dict, verbose: bool = True) -> dict:
             "deciles_bps": deciles}
 
 
-def random_control(ds: dict, trades: np.ndarray, draws: int = 1000) -> np.ndarray:
-    """Mean net per trade of random 3-long/3-short portfolios on the same trade hours."""
+def random_control(ds: dict, trades: np.ndarray, draws: int = 1000,
+                   legs: int | None = None) -> np.ndarray:
+    """Mean net per trade of random long/short portfolios on the same trade hours."""
+    if legs is None:
+        legs = 3
     rng = np.random.default_rng(SEED + 1)
     hours = np.unique(trades["hour"])
     tot = np.zeros(draws)
@@ -765,7 +769,7 @@ def random_control(ds: dict, trades: np.ndarray, draws: int = 1000) -> np.ndarra
         exit_raw = ds["exit_raw"][h, idx]
         last = ds["last_close"][h, idx]
         ok = np.isfinite(entry) & (np.isfinite(exit_raw) | np.isfinite(last))
-        if ok.sum() < 6:
+        if ok.sum() < 2 * legs:
             continue
         idx, entry, exit_raw, last = idx[ok], entry[ok], exit_raw[ok], last[ok]
         m = len(idx)
@@ -780,11 +784,11 @@ def random_control(ds: dict, trades: np.ndarray, draws: int = 1000) -> np.ndarra
         long_net = gross_long - fund - 2 * cost
         short_net = gross_short + fund - 2 * cost
         score = rng.random((draws, m))
-        pick = np.argpartition(score, 5, axis=1)[:, :6]
+        pick = np.argpartition(score, 2 * legs - 1, axis=1)[:, : 2 * legs]
         order = np.argsort(score[np.arange(draws)[:, None], pick], axis=1)
         pick = pick[np.arange(draws)[:, None], order]
-        tot += long_net[pick[:, :3]].sum(1) + short_net[pick[:, 3:]].sum(1)
-        cnt += 6
+        tot += long_net[pick[:, :legs]].sum(1) + short_net[pick[:, legs:]].sum(1)
+        cnt += 2 * legs
     return tot / np.maximum(cnt, 1)
 
 

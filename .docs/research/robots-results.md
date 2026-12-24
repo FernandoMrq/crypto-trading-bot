@@ -115,3 +115,15 @@ published 2019-2023 numbers. Intervals of 97.5%.
   the archive numbers of 2020-2021 must not be trusted.
 - Every one of the 20,831 kept futures files was downloaded and verified. These months are now used up for these ideas.
 - No day-trade rule has passed any test so far.
+
+## Optimization round on the 30-futures day-trade learner (2026-12-23): all six fail
+
+Program `research/daytrade_experts.py`, protocol `daytrade-experts.md`, result
+`daytrade-experts-results.md`. After the baseline -13.75 bps/trade, six pre-registered variants
+were tried on the same 2022-07 to 2023-12 development walk-forward (six looks, 99.17% intervals):
+small trees (+5.74 gross, -14.87 net), depth-2 trees (+1.77, -18.86), lambdarank ranking (+6.49,
+-10.97), four-expert regime MoE (+7.24, -12.78), two-expert cost-tier MoE (+0.74, -19.41), and
+top-one concentration (+9.61, -10.13; 3,292 trades). `top_one` predictions match the baseline
+exactly. All six net negative and lose in both halves; the best gross (+9.61) is still about half
+the ~19 bps round-trip cost. Every variant fails; the sealed 2024-01 to 2025-05 period stays
+closed, day trade stays off, and no more tuning is tried on 2022-2023.
