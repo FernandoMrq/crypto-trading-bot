@@ -11,6 +11,8 @@ dependencies = [
     "onnxmltools>=1.13",
     "pyarrow>=18",
     "scikit-learn>=1.6",
+    "websockets>=17.4",
+    "zstandard>=0.26.0",
 ]
 
 [dependency-groups]

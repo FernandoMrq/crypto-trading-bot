@@ -1,0 +1,19 @@
+# Public Binance USD-M futures market-data recorder. No credentials belong in this file.
+symbols = [
+  "BTCUSDT",
+  "ETHUSDT",
+  "ZECUSDT",
+  "SOLUSDT",
+  "XRPUSDT",
+  "DOGEUSDT",
+  "NEARUSDT",
+  "BNBUSDT",
+]
+depth_levels = 10
+depth_speed_ms = 100
+mark_price_speed = "1s"
+public_ws_base = "wss://fstream.binance.com/public"
+market_ws_base = "wss://fstream.binance.com/market"
+flush_seconds = 1.0
+status_seconds = 5.0
+min_free_gb = 50.0

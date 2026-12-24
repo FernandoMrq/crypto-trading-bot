@@ -1,6 +1,6 @@
 ---
 state: em andamento
-next_step: "Follow the Tendência do Bitcoin robot in paper ('in test', installed and running); day-trade line retired after the pre-registered hold test (look 11) failed and no more tuning is done on 2022-2023; pending app backlog: job-runner, simulate-view, retrain-pipeline, training-view, install-app"
+next_step: "Wait for the 24 h futures recorder measurement in /mnt/dados/cryptobot/futures, review size/gaps, then fix retention; follow Tendência do Bitcoin in paper ('in test', installed and running); pending app backlog: job-runner, simulate-view, retrain-pipeline, training-view, install-app"
 blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
 updated: 2026-12-24
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
@@ -44,6 +44,18 @@ hold test (look 11) also failed:
 `.docs/research/daytrade-round2-results.md`, `.docs/research/daytrade-hold-results.md`). Per the
 protocol the day-trade line retires and day trade stays off; no more tuning on 2022-2023 and no
 order-book recorder is started from this branch. The period 2024-01 to 2025-05 remains sealed.
+
+**New intraday line (2026-12-24):** the user confirmed the intraday work stays in this project.
+A new forward public-data recorder (`research/futures_recorder.py`, protocol
+`.docs/research/daytrade-data.md`, config `config/futures-recorder.toml`, user unit
+`cryptobot-futures-record.service`) is recording 8 liquid USD-M coin perpetuals (`BTCUSDT`,
+`ETHUSDT`, `ZECUSDT`, `SOLUSDT`, `XRPUSDT`, `DOGEUSDT`, `NEARUSDT`, `BNBUSDT`) to
+`/mnt/dados/cryptobot/futures`: top-10 book snapshots every 100 ms, aggregated trades, mark
+price/funding every 1 s and liquidations filtered to the universe, compressed with zstd into
+hourly files with local receive-ms prefix. It is a single 24 h size/gap measurement
+(`--duration-sec 86400`) with a 50 GB free-space guard; status is in
+`/mnt/dados/cryptobot/futures/status.json`. No new model, no retention set and no sealed data;
+REST open-interest/long-short polling waits for this measurement review.
 
 ## Latest verdicts (2026-12-21)
 

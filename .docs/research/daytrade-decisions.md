@@ -242,6 +242,23 @@ are negative in both halves; all quarters are negative except one positive quart
 tuning on 2022-2023; next honest levers are a conservative maker/limit fill-cost simulation or
 new order-flow/book data recorded live, each under a new pre-registered protocol.
 
+## New intraday line: forward public market-data recorder (2026-12-24)
+
+The user confirmed the intraday work stays in this repository. The old 2022-2023 line remains
+retired and the sealed period remains closed. A separate forward data line starts with protocol
+`daytrade-data.md`, program `research/futures_recorder.py`, tests
+`research/tests/test_futures_recorder.py`, config `config/futures-recorder.toml` and user unit
+`cryptobot-futures-record.service`.
+
+It records public Binance USD-M market data for 8 liquid coin perpetuals (`BTCUSDT`, `ETHUSDT`,
+`ZECUSDT`, `SOLUSDT`, `XRPUSDT`, `DOGEUSDT`, `NEARUSDT`, `BNBUSDT`) to
+`/mnt/dados/cryptobot/futures`: top-10 book levels every 100 ms, aggregated trades, mark
+price/funding every 1 s, and all-market liquidations filtered to the universe. Lines are
+`<local receive ms> <compact JSON>` in hourly `.jsonl.zst` files, with a 50 GB free-space guard.
+The first run is one 24 h measurement (`--duration-sec 86400`) to measure bytes/day, rate, gaps
+and reconnects before fixing retention or adding REST open interest/long-short polling. No new
+model or strategy test runs on this data yet.
+
 ## Portfolio-aware hold test on the day-trade learner (2026-12-24, look 11): fail
 
 Protocol `daytrade-hold.md`, program `research/daytrade_hold.py`, result
