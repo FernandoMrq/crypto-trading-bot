@@ -268,3 +268,28 @@ fine-tuning and Kaggle/recipe live behaviour remain unverified. The first H4 v2 
 scheduled for 2027-01-12 02:00 UTC, with the single
 count-failure retry at 2027-01-19 02:00 UTC only; artifacts stay under
 `/home/fernando/laya-eval/`.
+
+### Real forward smoke (2026-12-25, synthetic state only)
+
+Infrastructure check only, not an H4 look or score: no dataset row, count, label, sealed
+data or H4 artifact was read or written, and there was no training, Kaggle call or upload.
+The pinned base checkpoint at `/home/fernando/laya-eval/checkpoints/base` was loaded with
+Laya 0.6.0 as `Agent(..., device="cuda:0")` and run on a synthetic 42-feature state with fake
+token metadata. Report:
+`/home/fernando/laya-eval/reports/laya-forward-smoke-20261225T181935Z-1.json`
+(sha256 `3d2810ae52514db8a2428ff112de64134da5502cbe939f47c29353ec7814b1d6`).
+
+| Check | Result |
+|---|---|
+| Checkpoint manifest | verified before and after; 5 files unchanged |
+| Device / dtype / fallback | `cuda:0`, `torch.float16`, 0 CPU fallbacks before and after |
+| Synthetic state | 515 tokens; room at `max_len=640` is 575; input 580; no truncation/drop |
+| Load / forward | loaded in 2.44 s; 4 forwards: first 1.286 s, then 0.924-0.925 s (median 0.925 s) |
+| Output | `p_win` 0.2403 on all 4 forwards; synthetic only, not a performance result |
+| GPU memory | after load 1.685 GB allocated / 1.799 GB reserved; peak 2.427 GB allocated / 2.653 GB reserved on the 6,144 MiB GTX 1660 SUPER |
+| Model warning | Laya warns the base ships invalid temperatures and clamps `choice:11+` 0.10058 to 0.5 ("uncalibrated"); recorded, no config change |
+
+Result: real forward works locally and fits the 6 GB GPU comfortably for inference. Full
+fine-tune still does not fit locally (about 6.4 GB before activations), and zero-shot
+scoring, fine-tuning, Kaggle upload/training and the live recipe remain unverified; the H4
+v2 schedule is unchanged.

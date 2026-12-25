@@ -1,7 +1,7 @@
 ---
 state: em andamento
 next_step: "Gravação contínua de futuros ativa com retenção rotativa de 180 dias/teto de 150 GB + guard de 50 GB, vigiada a cada 5 min (alerta abaixo de 100 GB livres); H4 v2 congelado, corrigido e revisado, com primeiro gate agendado para 2027-01-12 02:00 UTC e retry condicional de contagem em 2027-01-19 02:00 UTC; seguir Tendência do Bitcoin em paper ('in test', instalado e rodando); backlog pendente do app: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
-blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado baixado e verificado, mas forward real/GPU/Kaggle ainda não testados; dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
+blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado baixado e verificado com forward real em GPU validado só em estado sintético, mas fine-tune/Kaggle e receita ao vivo ainda não testados; dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
 updated: 2026-12-25
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
@@ -120,10 +120,16 @@ upload or Kaggle run happened today. The pinned private base checkpoint is now d
 `85ee7375...`, `model.safetensors` sha256 `891102d3...`), verified by `laya_runner.py manifest`;
 real Laya `LayaEncoder` measured `head_max_len=192`, `max_positions=8192`, room 575 state
 tokens at `max_len=640` and 703 at 768 on synthetic states only (575 fits 640, 576 raises to
-768, 704 is rejected). Real model forward, GPU memory, Kaggle upload/training and the live
-recipe remain unverified. First gate is scheduled for 2027-01-12 02:00 UTC with the conditional
-count retry on 2027-01-19 02:00 UTC; Rust runtime is unchanged and paper replay still requires
-the later parity proof.
+768, 704 is rejected). A real forward smoke on 2026-12-25 with a synthetic 42-feature state
+(515 tokens, fake token metadata; no dataset rows or H4 look) loaded the base checkpoint on
+`cuda:0` in 2.44 s and returned `p_win=0.2403` on 4 forwards (~0.925 s each, `torch.float16`,
+0 CPU fallbacks, no truncation); peak GPU memory was 2.427 GB allocated on the 6,144 MiB card,
+and the checkpoint manifest was unchanged before/after. Laya warned the base has invalid
+temperature entries and clamped one to 0.5 ("uncalibrated"); recorded without config change.
+Full fine-tune, H4 zero-shot scoring, Kaggle upload/training and the live recipe remain
+unverified; the local 6 GB GPU still does not fit a full fine-tune. First gate is scheduled
+for 2027-01-12 02:00 UTC with the conditional count retry on 2027-01-19 02:00 UTC; Rust
+runtime is unchanged and paper replay still requires the later parity proof.
 
 ## Latest verdicts (2026-12-21)
 
