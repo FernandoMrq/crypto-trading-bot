@@ -1,7 +1,7 @@
 ---
 state: em andamento
 next_step: "Revisar a medição de 24 h do gravador de futuros (termina 2026-12-25 14:15 UTC) e retenção; H4 v2 congelado, corrigido e revisado, com primeiro gate agendado para 2027-01-12 02:00 UTC e retry condicional de contagem em 2027-01-19 02:00 UTC; seguir Tendência do Bitcoin em paper ('in test', instalado e rodando); backlog pendente do app: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
-blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado ainda não baixado e comportamento real Laya/Kaggle/GPU não testado; medição de futuros aguardando encerramento; dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
+blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado baixado e verificado, mas forward real/GPU/Kaggle ainda não testados; medição de futuros aguardando encerramento; dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
 updated: 2026-12-25
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
@@ -92,10 +92,15 @@ range, clean build manifest with recorded evaluation repo state, device/dtype/no
 checks, numeric-before-Laya,
 privacy placeholders before real upload, persistent single OOM retry and no overwrite; 306
 research tests and the full Rust flow pass. No real H4 v2 look, scoring, dry-run, training,
-upload or Kaggle run happened today; the pinned base checkpoint is not downloaded and real
-Laya/Kaggle/GPU behaviour remains unverified. First gate is scheduled for 2027-01-12 02:00 UTC
-with the conditional count retry on 2027-01-19 02:00 UTC; Rust runtime is unchanged and paper
-replay still requires the later parity proof.
+upload or Kaggle run happened today. The pinned private base checkpoint is now downloaded to
+`/home/fernando/laya-eval/checkpoints/base` (808 MB, revision `55cf4c4...`; manifest sha256
+`85ee7375...`, `model.safetensors` sha256 `891102d3...`), verified by `laya_runner.py manifest`;
+real Laya `LayaEncoder` measured `head_max_len=192`, `max_positions=8192`, room 575 state
+tokens at `max_len=640` and 703 at 768 on synthetic states only (575 fits 640, 576 raises to
+768, 704 is rejected). Real model forward, GPU memory, Kaggle upload/training and the live
+recipe remain unverified. First gate is scheduled for 2027-01-12 02:00 UTC with the conditional
+count retry on 2027-01-19 02:00 UTC; Rust runtime is unchanged and paper replay still requires
+the later parity proof.
 
 ## Latest verdicts (2026-12-21)
 

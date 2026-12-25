@@ -260,7 +260,11 @@ final fix pass (frozen date-range enforcement, clean-tree build and recorded eva
 state, mandatory metadata/fit hashes, distinct tuned checkpoint, committed end-to-end synthetic
 test) close the audit findings; 306 research tests and the Rust flow pass. Pre-look interpretations are in
 `laya-evaluation.md`. No real dataset look, Laya scoring, dry-run, training, upload or Kaggle
-run happened on 2026-12-25; pinned base checkpoint, real Laya forward and Kaggle/GPU behaviour
-remain unverified. The first H4 v2 gate is scheduled for 2027-01-12 02:00 UTC, with the single
+run happened on 2026-12-25; the pinned private base checkpoint is downloaded to
+`/home/fernando/laya-eval/checkpoints/base` and verified by `laya_runner.py manifest` (manifest
+sha256 `85ee7375...`), and real-tokenizer synthetic length planning measured room 575 at
+`max_len=640` / 703 at 768 (head 192, positions 8192); real model forward, GPU memory,
+fine-tuning and Kaggle/recipe live behaviour remain unverified. The first H4 v2 gate is
+scheduled for 2027-01-12 02:00 UTC, with the single
 count-failure retry at 2027-01-19 02:00 UTC only; artifacts stay under
 `/home/fernando/laya-eval/`.
