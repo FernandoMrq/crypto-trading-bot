@@ -11,6 +11,7 @@ earlier file or report: each dataset and each Kaggle attempt gets its own folder
 
 ```bash
 REPO=<repository root>
+CRYPTOBOT=${CRYPTOBOT:-$REPO/target/release/cryptobot}  # release binary; record its sha256
 LAYA=~/@me/local-ai-rs/.runtime/qa/laya-vega-20261210/.venv/bin   # Laya 0.6.0
 H=/home/fernando/laya-eval
 BASE=$H/checkpoints/base
@@ -26,24 +27,35 @@ KERNEL=<owner>/laya-h4-fit-train
 
 ```bash
 cd $REPO
-cryptobot dataset build --from 2026-12-22T00:00:00Z --to $TO \
-  --data-dir $SNAPSHOT --out-dir $H/datasets --runs-dir $H/runs
+test -z "$(git status --porcelain)"       # clean tree; builder refuses a dirty checkout
+cargo build --release -p cryptobot
+mkdir -p $H/reports
+sha256sum $CRYPTOBOT | tee $H/reports/cryptobot-$(date -u +%Y%m%dT%H%M%SZ).sha256
+$CRYPTOBOT dataset build --from 2026-12-22T00:00:00Z --to $TO \
+  --data-dir $SNAPSHOT --config-dir $REPO/config \
+  --out-dir $H/datasets --runs-dir $H/runs
 ID=<dataset id the build printed>
 D=$H/datasets/$ID  J=$H/jsonl/$ID  SC=$H/scores/$ID  R=$H/reports/$ID
 cd research
 test ! -e $J && uv run python laya_dataset.py --dataset $D --out $J
 uv run python laya_compare.py gate --dataset $D
-test ! -e $R/numeric.json && uv run python laya_compare.py numeric --dataset $D --out $R/numeric.json
+test ! -e $R/numeric.json && uv run python laya_compare.py numeric \
+  --dataset $D --sidecars $J --out $R/numeric.json
 ```
 
 - `gate` must say `ready for dry-run`. It exits 0 either way, so read the decision.
 - `numeric.json` must say `numeric passed, scores pending`. Anything else means no Laya scoring,
   no upload and no GPU time: the runner and `stage` refuse the report.
+- Do not change the Python environment between `numeric` and `compare`: the numeric report hash
+  covers the interpreter and library versions, and all 12 score metadata records carry that hash.
+- A report whose reason starts with `invalid input` is a harness error, not a data-count failure:
+  do not count it as the 2027-01-19 retry trigger. Fix the harness and write a new report file
+  (never overwrite the failed report).
 
 ## 2. Private base checkpoint (once, needs network)
 
 ```bash
-hf download convaiinnovations/laya --revision $REV --local-dir $BASE \
+$LAYA/hf download convaiinnovations/laya --revision $REV --local-dir $BASE \
   --include rl_agent_config.json --include model.safetensors \
   --include 'tokenizer/*' --include 'encoder/*'
 test ! -e $H/checkpoints/base.manifest.json &&
@@ -100,7 +112,11 @@ pre && kaggle datasets create -p $S/privacy/dataset -t
 kaggle datasets status $DATASET                                   # wait for ready
 kaggle datasets metadata $DATASET -p $S/remote/dataset-placeholder &&
   pre --remote-dataset $S/remote/dataset-placeholder/dataset-metadata.json &&
-  kaggle datasets version -p $S/dataset -m "H4 v2 fit files" -t   # first real upload
+  BEFORE=$(kaggle datasets status $DATASET --format 'json(current_version_number)' | jq -r .current_version_number) &&
+  kaggle datasets version -p $S/dataset -m "H4 v2 fit files" -t
+# wait until status is ready AND current_version_number > BEFORE before continuing
+kaggle datasets metadata $DATASET -p $S/remote/dataset &&
+  pre --remote-dataset $S/remote/dataset/dataset-metadata.json
 
 # b. Placeholder kernel under the training kernel's id; --no-run saves it without running.
 kaggle kernels push -p $S/privacy/kernel --no-run
@@ -108,7 +124,8 @@ kaggle kernels pull $KERNEL -m -p $S/remote/kernel-placeholder &&
   pre --remote-kernel $S/remote/kernel-placeholder/kernel-metadata.json
 
 # c. Both again on the real versions, then push. This push starts the run.
-kaggle datasets status $DATASET                                   # wait for ready
+#    First check `kaggle datasets status $DATASET --format json(status,current_version_number)`
+#    reports ready and the new version, then:
 kaggle datasets metadata $DATASET -p $S/remote/dataset &&
   pre --remote-dataset $S/remote/dataset/dataset-metadata.json \
     --remote-kernel $S/remote/kernel-placeholder/kernel-metadata.json &&
@@ -175,8 +192,11 @@ retrieved, count the whole session and pass `--oom-retry-used`. If the total rea
 seconds, the cap is reached: stop.
 
 The dataset and kernel now exist: skip `datasets create` and start with
-`kaggle datasets metadata` and its check, then continue from `datasets version`. Push with
-`-t` set to 32400 minus the prior seconds.
+`kaggle datasets metadata` and its check, then continue from `datasets version`. Record
+`current_version_number` before the version upload and verify with
+`kaggle datasets status $DATASET --format 'json(status,current_version_number)'` that the
+status is ready and the number increased before pushing the kernel; otherwise a restage can
+silently reuse the old inputs. Push with `-t` set to 32400 minus the prior seconds.
 
 ## Reading the scores
 

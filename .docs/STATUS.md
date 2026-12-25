@@ -1,8 +1,8 @@
 ---
 state: em andamento
-next_step: "Wait for the 24 h futures recorder measurement in /mnt/dados/cryptobot/futures (~2026-12-25 11:15 -03), review size/gaps, then fix retention; decide Laya gate scope/readiness gaps G1-G5 before rerun (4,873/5,000 text items on 2026-12-25, 127 short); follow Tendência do Bitcoin in paper ('in test', installed and running); pending app backlog: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
-blocker: "Laya not promoted: gate 4,873/5,000 trainable items with text on 2026-12-25 (127 short; training-fold text 4/899/2,243); no Laya predictor/compare command and readiness gaps G1-G5 open (512-token truncation, per-fold gate, missing-text rows kept, feature-vs-veto rule, /v1/systemone route); full fine-tune does not fit 6 GB GPU"
-updated: 2026-12-24
+next_step: "Revisar a medição de 24 h do gravador de futuros (termina 2026-12-25 14:15 UTC) e retenção; H4 v2 congelado, corrigido e revisado, com primeiro gate agendado para 2027-01-12 02:00 UTC e retry condicional de contagem em 2027-01-19 02:00 UTC; seguir Tendência do Bitcoin em paper ('in test', instalado e rodando); backlog pendente do app: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
+blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado ainda não baixado e comportamento real Laya/Kaggle/GPU não testado; medição de futuros aguardando encerramento; dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
+updated: 2026-12-25
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
 ---
@@ -72,19 +72,29 @@ for Brazilian residents, Hyperliquid is not restricted in its terms but is unlic
 non-custodial, and B3 BIT futures are a regulated domestic fallback; written venue confirmation
 and Brazilian legal/tax counsel are required before any real money.
 
-**Laya (2026-12-25):** a fresh dataset built read-only from the live store
-(`d127a3521f282fd021518e922a1da17c9b23c1eb2d71879d872303ad3ba5ccc7`, 2026-12-19T00:00Z to
-2026-12-25T02:00Z; 230,093 rows, 8,317 trainable) reached **4,873 of 5,000** trainable items with
-sanitized text (127 short; win 1,006, loss 267, unsellable 3,600), so the gate remains
-`insufficient data` and no zero-shot, dry-run or fine-tune was started. Timely snapshots now cover
-about 99% of new trainable items (1,500-1,900 text items/day), so the total should pass within
-hours; training-fold text is still sparse (fold 1/2/3 train 4/899/2,243). The readiness audit
-`.docs/research/laya-readiness.md` found the gate, JSONL builder and `laya-train --dry-run` work
-but there is no predictor/compare command and five gaps need decisions before a rerun: 512-token
-truncation with 42 features (G1), total-vs-training-fold gate (G2), JSONL keeps rows without text
-(G3), rule tests a feature while the bot uses a veto (G4), and port 8000 has no `/v1/systemone`
-route (G5). Full fine-tune does not fit the 6 GB GPU (Kaggle upload needs approval); zero-shot
-does. The gate worker's `/tmp/opencode/laya-eval` dataset (147 MB, tmpfs) is ephemeral.
+**Laya (2026-12-25):** H4 v1 gate stayed `insufficient data`: the fresh read-only dataset
+`d127a3521f282fd021518e922a1da17c9b23c1eb2d71879d872303ad3ba5ccc7` (2026-12-19T00:00Z to
+2026-12-25T02:00Z; 230,093 rows, 8,317 trainable) reached 4,873 of 5,000 trainable items with
+sanitized text (127 short; win 1,006, loss 267, unsellable 3,600; training-fold text
+4/899/2,243), and no zero-shot, dry-run or fine-tune was started on it. GPT-6.3-Astra's binding
+H4 v2 protocol is frozen in `.docs/research/laya-evaluation.md` (with pre-look clarifications):
+range starts 2026-12-22T00:00Z; first exclusive end 2027-01-12T00:00Z at 02:00Z; only a count
+failure allows the retry end 2027-01-19T00:00Z at 02:00Z, same start, then stop; cutoffs are
+never moved for late execution or performance; durable private artifacts stay under
+`/home/fernando/laya-eval/`. The original three walk-forward folds use fit/calibration/valid
+thresholds and class checks after both 31-minute embargo and pair purges, numeric first, Laya
+0.6.0 pinned at commit `55cf4c4...` with `max_len` 640 (768 only on pre-scoring overflow),
+veto-only paper-replay promotion and the guarded Gemini Decision 2 fallback. Implementation
+landed in `research/{laya_dataset,laya_compare,laya_runner,kaggle_laya_finetune}.py` with
+ordered commands in `.docs/research/laya-kaggle-recipe.md`. Two read-only Opus reviews and final
+fixes closed the High/Medium findings: mandatory score/fit/base provenance, enforced frozen
+range, clean build/eval commits, device/dtype/no-CPU-fallback checks, numeric-before-Laya,
+privacy placeholders before real upload, persistent single OOM retry and no overwrite; 306
+research tests and the full Rust flow pass. No real H4 v2 look, scoring, dry-run, training,
+upload or Kaggle run happened today; the pinned base checkpoint is not downloaded and real
+Laya/Kaggle/GPU behaviour remains unverified. First gate is scheduled for 2027-01-12 02:00 UTC
+with the conditional count retry on 2027-01-19 02:00 UTC; Rust runtime is unchanged and paper
+replay still requires the later parity proof.
 
 ## Latest verdicts (2026-12-21)
 

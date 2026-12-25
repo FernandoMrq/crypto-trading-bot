@@ -152,3 +152,10 @@ Decision 2 becomes an allowed exploratory offline fallback under the exact trigg
 terms, caps (30M input tokens/$3 equivalent, 3 hours) and protocol in `laya-evaluation.md`,
 only when verified access exists; no new spend. Frozen config hashes are recorded in
 `laya-evaluation.md`; no training, upload, new look or threshold search on 2026-12-25.
+
+Implementation landed the same day in `research/{laya_dataset,laya_compare,laya_runner,
+kaggle_laya_finetune}.py` with commands in `.docs/research/laya-kaggle-recipe.md`; two
+read-only Opus reviews and final fixes closed the audit findings before any look (306 research
+tests pass). The first gate is scheduled for 2027-01-12 02:00 UTC; the 2027-01-19 02:00 UTC
+retry is conditional on a count-only failure. No real H4 v2 look, scoring, training, upload or
+Kaggle run occurred on 2026-12-25.

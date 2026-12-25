@@ -248,3 +248,19 @@ terms, request format, safeguards and caps (30M input tokens/$3 equivalent, 3 ho
 in `laya-evaluation.md`; verify access/quota/privacy terms before any call, no new spend, no
 runtime integration, no real money. No training, upload, new look or threshold search on
 2026-12-25.
+
+**H4 v2 implementation (2026-12-25, pre-look):** landed `laya_dataset.py` (per-fold H4 split,
+JSONL/sidecars, frozen range/config/input/run manifest), `laya_compare.py` (`gate`, `numeric`,
+`compare`; mandatory provenance, numeric-first, standalone diagnostic masks, veto promotion,
+pair bootstrap, fallback separation), `laya_runner.py` (length plan, dry-run, scoring with
+device/dtype/no-CPU-fallback checks), `kaggle_laya_finetune.py` and
+`.docs/research/laya-kaggle-recipe.md` (private fit-only staging, base/numeric proof, privacy
+placeholders first, persistent single OOM retry, 9 h cap). Two read-only Opus reviews and a
+final fix pass (frozen date-range enforcement, clean-tree build/eval commits, mandatory
+metadata/fit hashes, distinct tuned checkpoint, committed end-to-end synthetic test) close the
+audit findings; 306 research tests and the Rust flow pass. Pre-look interpretations are in
+`laya-evaluation.md`. No real dataset look, Laya scoring, dry-run, training, upload or Kaggle
+run happened on 2026-12-25; pinned base checkpoint, real Laya forward and Kaggle/GPU behaviour
+remain unverified. The first H4 v2 gate is scheduled for 2027-01-12 02:00 UTC, with the single
+count-failure retry at 2027-01-19 02:00 UTC only; artifacts stay under
+`/home/fernando/laya-eval/`.

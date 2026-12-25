@@ -282,14 +282,17 @@ implementation readings found by the read-only audit.
   `no_fill`/`unknown` stay excluded because they are not scored outcome labels. Missing-text
   numeric buys bypass Laya; Rust's current call to Laya when both fields are missing is
   reported as sensitivity, not as a promoted policy.
-- **Run and score provenance:** dataset build requires `summary.json` and writes a run
-  manifest with repository commit, clean/dirty flag, the seven frozen config hashes, the five
-  dataset file hashes and the `from_ms`/`to_ms` range. Compare copies and verifies that
-  manifest (a dirty build or any hash/range mismatch rejects). Score metadata are mandatory for
-  both `zero_shot` and `tuned`, all folds and scored roles; identities, score/sidecar/checkpoint
-  hashes, `max_len`, device, dtype and zero CPU fallbacks must be valid and consistent, and
-  tuned metadata must carry `fit_sha256` matching the verified fit corpus. Missing metadata,
-  missing/extra/duplicate rows or invalid probabilities are harness errors.
+- **Run and score provenance:** dataset build requires `summary.json`, a clean worktree and
+  one of the two frozen ranges (`2026-12-22` to `2027-01-12`, or to the count-only retry
+  `2027-01-19`), and writes a run manifest with repository commit, dirty flag, the seven frozen
+  config hashes, the five dataset file hashes and the `from_ms`/`to_ms` range. Compare copies and
+  verifies that manifest (a dirty build or any range/hash mismatch rejects) and records its own
+  repository commit/dirty state without changing the numeric report hash. Score metadata are
+  mandatory for both `zero_shot` and `tuned`, all folds and scored roles; identities,
+  numeric-report hash, JSONL/sidecar/score/checkpoint hashes, `max_len`, device, dtype and zero
+  CPU fallbacks must be valid and consistent, tuned metadata must carry `fit_sha256` matching
+  the verified fit corpus, and a tuned checkpoint must differ from the zero-shot base. Missing
+  metadata, missing/extra/duplicate rows or invalid probabilities are harness errors.
 - **Failure classes and fallback:** malformed inputs, missing hashes/metadata or invalid
   probabilities are shared-harness errors, never Gemini triggers, and must be fixed first.
   Valid-format collapsed scores (constant scores or a non-positive/non-finite Platt slope),
