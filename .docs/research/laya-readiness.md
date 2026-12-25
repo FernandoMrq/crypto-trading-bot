@@ -256,9 +256,9 @@ pair bootstrap, fallback separation), `laya_runner.py` (length plan, dry-run, sc
 device/dtype/no-CPU-fallback checks), `kaggle_laya_finetune.py` and
 `.docs/research/laya-kaggle-recipe.md` (private fit-only staging, base/numeric proof, privacy
 placeholders first, persistent single OOM retry, 9 h cap). Two read-only Opus reviews and a
-final fix pass (frozen date-range enforcement, clean-tree build/eval commits, mandatory
-metadata/fit hashes, distinct tuned checkpoint, committed end-to-end synthetic test) close the
-audit findings; 306 research tests and the Rust flow pass. Pre-look interpretations are in
+final fix pass (frozen date-range enforcement, clean-tree build and recorded evaluation repo
+state, mandatory metadata/fit hashes, distinct tuned checkpoint, committed end-to-end synthetic
+test) close the audit findings; 306 research tests and the Rust flow pass. Pre-look interpretations are in
 `laya-evaluation.md`. No real dataset look, Laya scoring, dry-run, training, upload or Kaggle
 run happened on 2026-12-25; pinned base checkpoint, real Laya forward and Kaggle/GPU behaviour
 remain unverified. The first H4 v2 gate is scheduled for 2027-01-12 02:00 UTC, with the single

@@ -88,7 +88,8 @@ veto-only paper-replay promotion and the guarded Gemini Decision 2 fallback. Imp
 landed in `research/{laya_dataset,laya_compare,laya_runner,kaggle_laya_finetune}.py` with
 ordered commands in `.docs/research/laya-kaggle-recipe.md`. Two read-only Opus reviews and final
 fixes closed the High/Medium findings: mandatory score/fit/base provenance, enforced frozen
-range, clean build/eval commits, device/dtype/no-CPU-fallback checks, numeric-before-Laya,
+range, clean build manifest with recorded evaluation repo state, device/dtype/no-CPU-fallback
+checks, numeric-before-Laya,
 privacy placeholders before real upload, persistent single OOM retry and no overwrite; 306
 research tests and the full Rust flow pass. No real H4 v2 look, scoring, dry-run, training,
 upload or Kaggle run happened today; the pinned base checkpoint is not downloaded and real
