@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import math
+import subprocess
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
@@ -21,6 +22,17 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FROZEN_CONFIG_SHA256 = {
+    "config/features.toml": "2fd6b168681a8bc7bd3a98458f9ede7c9822574394d34b07d30595cddaf9dce0",
+    "config/labels.toml": "49b08aa8517f909658925cc5641d2c1930b7e8d83f9929cf0e2fc3179a7a3d89",
+    "config/strategies.toml": "8d3f8be1c208f7c598f2c4dd1a2cea7cdba658fcc840b67781a7c949287f8524",
+    "config/sim.toml": "faf35ab8ff014962b48fee5a5a4252e5c070ac35d52a438239773bc352f5183f",
+    "config/holdout.toml": "cf83403dd7872f1c9ca829c32408ae6d16e3335e2fe83f4f22eedabeb1c45d74",
+    "config/risk.toml": "9d3d9be9697a7be71c63e64873bd12abf7ff00f96992c7f6da663eee3a9c77e7",
+    "config/alerts.toml": "0e14aa6fd35c6b441e2f68a2ffdfa378fbbf7daf27dfe3971f9c27bb6dddc952",
+}
+INPUT_FILES = ("features.parquet", "labels.parquet", "folds.parquet", "text.parquet")
 KEY_COLUMNS = ("row_id", "pair", "age_index", "decision_ms")
 TRAIN_CLASSES = ("win", "loss", "unsellable")
 EXCLUDED_CLASSES = ("no_fill", "unknown")
@@ -124,7 +136,7 @@ def _jsonable(value):
 
 def load_dataset(dataset_dir: Path) -> tuple[list[Row], dict[int, dict[str, list[int]]]]:
     dataset_dir = Path(dataset_dir)
-    for required in ("features.parquet", "labels.parquet", "folds.parquet", "text.parquet"):
+    for required in INPUT_FILES:
         path = dataset_dir / required
         if not path.is_file():
             raise LayaDatasetError(f"missing {required} in {dataset_dir}")
@@ -291,6 +303,8 @@ def _h4_splits(dataset_dir: Path) -> tuple[list[Row], dict[int, dict[str, list[i
 def h4_splits(dataset_dir: Path) -> dict[int, dict[str, list[int]]]:
     """Return H4 v2 eligible row IDs per original fold and fit/calibration/valid role.
 
+    Exclude no_fill and unknown before splitting. Only win/loss/unsellable rows
+    participate in time and pair purges or receive scores.
     Order is (decision_ms, row_id). Reserve the latest 20% of trainable training rows,
     rounding up and moving all boundary ties into calibration. At fit|calibration and
     then train|valid, drop earlier rows sharing any later pair or with decision_ms
@@ -330,16 +344,54 @@ def _write_role(path: Path, identity: dict, rows: list[Row], ids: list[int]) -> 
     return {**files, "sidecar": sidecar.name, "sidecar_sha256": hashlib.sha256(data).hexdigest()}
 
 
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _repo_state() -> tuple[str, bool]:
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True)
+    status = subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO_ROOT)
+    return commit.strip(), bool(status)
+
+
+def provenance(dataset_dir: Path) -> dict:
+    """Recompute the frozen dataset and configuration identity at build and evaluation."""
+    summary_path = dataset_dir / "summary.json"
+    if not summary_path.is_file():
+        raise LayaDatasetError(f"missing {summary_path}")
+    summary = json.loads(summary_path.read_bytes())
+    if not isinstance(summary, dict) or summary.get("dataset_id") != dataset_dir.name:
+        raise LayaDatasetError(f"{summary_path}: dataset_id mismatch")
+    bounds = {key: summary.get(key) for key in ("from_ms", "to_ms")}
+    if any(type(v) is not int for v in bounds.values()) or bounds["from_ms"] >= bounds["to_ms"]:
+        raise LayaDatasetError(f"{summary_path}: invalid range")
+    for name, expected in FROZEN_CONFIG_SHA256.items():
+        if not (REPO_ROOT / name).is_file() or sha256(REPO_ROOT / name) != expected:
+            raise LayaDatasetError(f"frozen config mismatch: {name}")
+    return {
+        "protocol": "H4 v2",
+        "dataset_id": dataset_dir.name,
+        "source_dataset": str(dataset_dir),
+        "range": bounds,
+        "input_sha256": {
+            name: sha256(dataset_dir / name) for name in ("summary.json", *INPUT_FILES)
+        },
+        "config_sha256": FROZEN_CONFIG_SHA256.copy(),
+    }
+
+
 def build_laya_dataset(dataset_dir: Path, out_dir: Path) -> dict:
     """Write H4 v2 cases, identity sidecars and a bounded manifest of hashes and counts."""
     dataset_dir = Path(dataset_dir).resolve()
     rows, splits, report = _h4_splits(dataset_dir)
+    report.update(provenance(dataset_dir))
+    commit, dirty = _repo_state()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     report.update(
-        protocol="H4 v2",
-        dataset_id=dataset_dir.name,
-        source_dataset=str(dataset_dir),
+        repo_commit=commit,
+        repo_dirty=dirty,
         created_utc=datetime.now(UTC).isoformat(),
         files={},
     )

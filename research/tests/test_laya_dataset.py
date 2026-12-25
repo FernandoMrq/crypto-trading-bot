@@ -30,6 +30,9 @@ def write_raw(
     path.mkdir(parents=True, exist_ok=True)
     rows = len(classes)
     ids = list(range(rows))
+    (path / "summary.json").write_text(
+        json.dumps({"dataset_id": path.name, "from_ms": 0, "to_ms": 30_000_000})
+    )
     pq.write_table(
         pa.table(
             {
@@ -218,6 +221,14 @@ def test_three_folds_ordered_identities_and_deterministic_hashes(tmp_path):
     assert report["protocol"] == "H4 v2"
     assert report["dataset_id"] == dataset.name
     assert report["source_dataset"] == str(dataset)
+    assert (report["repo_commit"], report["repo_dirty"]) == ld._repo_state()
+    assert len(report["repo_commit"]) == 40 and type(report["repo_dirty"]) is bool
+    assert report["range"] == {"from_ms": 0, "to_ms": 30_000_000}
+    assert report["input_sha256"] == {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in dataset.iterdir()
+    }
+    assert report["config_sha256"] == ld.FROZEN_CONFIG_SHA256
+    assert len(report["config_sha256"]) == 7
     assert datetime.fromisoformat(report["created_utc"]).utcoffset().total_seconds() == 0
     assert report["rows"] == 7 and report["with_text"] == 5
     assert report["excluded"] == {"no_fill": 1, "unknown": 1, "missing_text": 0}
@@ -351,3 +362,32 @@ def test_cli_prints_counts(tmp_path, capsys):
     assert fit["classes"] == {"win": 1, "loss": 0, "unsellable": 0}
     assert (out / fit["sidecar"]).is_file()
     assert report == json.loads((out / "manifest.json").read_text())
+
+
+def test_summary_and_frozen_configs_required(tmp_path, monkeypatch):
+    dataset = write_synthetic(tmp_path / "dataset")
+    out = tmp_path / "out"
+    with monkeypatch.context() as patch:
+        patch.setitem(ld.FROZEN_CONFIG_SHA256, "config/features.toml", "0" * 64)
+        with pytest.raises(ld.LayaDatasetError, match="config/features.toml"):
+            ld.build_laya_dataset(dataset, out)
+    summary = dataset / "summary.json"
+    summary.write_text(json.dumps({"dataset_id": "wrong", "from_ms": 0, "to_ms": 1}))
+    with pytest.raises(ld.LayaDatasetError, match="dataset_id"):
+        ld.build_laya_dataset(dataset, out)
+    summary.unlink()
+    with pytest.raises(ld.LayaDatasetError, match="summary.json"):
+        ld.build_laya_dataset(dataset, out)
+    assert not out.exists()
+
+
+def test_excluded_labels_neither_purge_earlier_pairs_nor_enter_splits(tmp_path):
+    dataset = write_raw(
+        tmp_path / "dataset",
+        classes=["win", "loss", "no_fill", "unknown", "win"],
+        names=["Token"] * 5,
+        symbols=[None] * 5,
+        pairs=["a", "b", "a", "b", "c"],
+        fold_rows=[(1, i, "train" if i < 2 else "valid") for i in range(5)],
+    )
+    assert ld.h4_splits(dataset)[1] == {"fit": [0], "calibration": [1], "valid": [4]}

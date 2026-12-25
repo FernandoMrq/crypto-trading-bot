@@ -107,12 +107,12 @@ def test_injected_predictors_run_on_four_variants_without_any_model():
 def dataset(tmp_path, monkeypatch):
     root = tmp_path / "fixture"
     root.mkdir()
-    ids = np.arange(8503)
+    ids = np.arange(553)
     # Every five rows have two wins. Numeric also buys one loss, tuned veto removes it.
     kind = ids % 5
     labels = np.array(["win", "loss", "unsellable", "win", "loss"])[kind]
     net = np.array([0.1, -0.05, -0.1, 0.1, -0.05])[kind]
-    net[5000:] *= 2
+    net[200:] *= 2
     manifest = b"fixture"
     sha = hashlib.sha256(manifest).hexdigest()
     (root / "summary.json").write_text(
@@ -121,6 +121,8 @@ def dataset(tmp_path, monkeypatch):
                 "dataset_id": root.name,
                 "feature_manifest_sha256": sha,
                 "embargo_ms": 0,
+                "from_ms": 0,
+                "to_ms": 553 * 3_600_000,
             }
         )
     )
@@ -129,7 +131,7 @@ def dataset(tmp_path, monkeypatch):
             "row_id": ids,
             "pair": [f"p{i}" for i in ids],
             "age_index": ids,
-            "decision_ms": ids * 1000,
+            "decision_ms": ids * 3_600_000,
             "liquidity_bnb": np.full(len(ids), 10.0),
             "age_blocks": np.where(np.isin(kind, [0, 1, 3]), 8.0, 2.0),
         }
@@ -147,31 +149,28 @@ def dataset(tmp_path, monkeypatch):
         pa.table(
             {
                 "row_id": ids,
-                "token_name": ["Name"] * 8500 + [None, "\0\n", ""],
+                "token_name": ["Name"] * 550 + [None, "\0\n", ""],
                 "token_symbol": [None] * len(ids),
             }
         ),
         root / "text.parquet",
     )
     assignments = []
-    splits = {}
     for f in (1, 2, 3):
-        start = 5500 + (f - 1) * 1000
-        splits[f] = {
-            "fit": list(range(5000)),
-            "calibration": list(range(5000, 5500)),
-            "valid": list(range(start, start + 1000)),
-        }
-        assignments.extend((i, f, "train") for i in range(5500))
-        assignments.extend((i, f, "valid") for i in [*splits[f]["valid"], 8499 + f])
+        start = 250 + (f - 1) * 100
+        assignments.extend((i, f, "train") for i in range(250))
+        assignments.extend((i, f, "valid") for i in [*range(start, start + 100), 549 + f])
     cols = zip(*assignments, strict=True)
     pq.write_table(
         pa.table(dict(zip(("row_id", "fold", "role"), cols, strict=True))), root / "folds.parquet"
     )
-    monkeypatch.setattr(ld, "h4_splits", lambda _: splits, raising=False)
+    assert lc.MIN_ROWS == {"fit": 5000, "calibration": 500, "valid": 1000}
+    monkeypatch.setattr(lc, "MIN_ROWS", {"fit": 200, "calibration": 50, "valid": 100})
+    monkeypatch.setattr(ld, "_repo_state", lambda: ("a" * 40, False))
+    ld.build_laya_dataset(root, tmp_path / "jsonl")
 
     def fit(ds, rows, hp, seed):
-        assert rows.tolist() == list(range(5000))
+        assert rows.tolist() == list(range(200))
         assert hp == se.DEFAULT_HP and seed == 7
 
     monkeypatch.setattr(tg, "fit", fit)
@@ -183,14 +182,14 @@ def test_cli_gate_prints_json(dataset, capsys):
     assert lc.main(["gate", "--dataset", str(dataset)]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["protocol"] == "H4 v2" and out["decision"] == "ready for dry-run"
-    assert out["needed"] == {"fit": 5000, "calibration": 500, "valid": 1000}
-    assert out["trainable_with_text"] == 8500
+    assert out["needed"] == {"fit": 200, "calibration": 50, "valid": 100}
+    assert out["trainable_with_text"] == 550
     assert out["excluded"] == {"missing_text": 3, "no_fill": 0, "unknown": 0}
-    assert out["folds"]["2"]["valid"]["classes"] == {"win": 400, "loss": 400, "unsellable": 200}
+    assert out["folds"]["2"]["valid"]["classes"] == {"win": 40, "loss": 40, "unsellable": 20}
     assert out["descriptive_unique_rows_by_role"] == {
-        "fit": 5000,
-        "calibration": 500,
-        "valid": 3000,
+        "fit": 200,
+        "calibration": 50,
+        "valid": 300,
     }
     with pytest.raises(SystemExit):
         lc.main(["gate", "--dataset", str(dataset), "--min-items", "1"])
@@ -201,7 +200,7 @@ def test_gate_per_role_no_duplicate_or_total_credit(dataset, role):
     splits = ld.h4_splits(dataset)
     ids = splits[2][role]
     ids[-1] = ids[0]
-    out = lc.gate_dataset(dataset)
+    out = lc._gate(ld.load_dataset(dataset)[0], splits)
     assert out["decision"] == "insufficient data"
     assert out["folds"][2][role]["total"] == len(ids) - 1
     assert f"fold 2 {role}: {len(ids) - 1} < {len(ids)}" in out["failures"]
@@ -217,7 +216,7 @@ def test_gate_all_classes_required_in_every_role_and_fold(dataset):
                 altered = {**splits, fold: {**splits[fold], role: ids}}
                 assert f"fold {fold} {role}: missing {label}" in lc._gate(rows, altered)["failures"]
     del splits[3]
-    assert lc.gate_dataset(dataset)["decision"] == "insufficient data"
+    assert lc._gate(rows, splits)["decision"] == "insufficient data"
 
 
 def test_numeric_safety_matches_rust():
@@ -242,7 +241,7 @@ def test_fit_only_means_ranges_and_calibration(dataset):
     ds = tg.load_dataset(dataset)
     split = ld.h4_splits(dataset)[1]
     features = pq.read_table(dataset / "features.parquet")
-    ds.x[5000:, 0] = 500
+    ds.x[200:, 0] = 500
     batch, card = lc._numeric_fold(ds, features, split, 1)
     assert card["win_mean_bnb"] == pytest.approx(0.1)
     assert card["nonwin_mean_bnb"] == pytest.approx(-0.2 / 3)
@@ -250,26 +249,28 @@ def test_fit_only_means_ranges_and_calibration(dataset):
     tail = split["calibration"]
     expected = cal.fit_platt(ds.x[tail, 1] / 10.0, (ds.classes[tail] == "win").astype(int))
     assert card["numeric"] == expected.to_json()
-    assert batch["buy"].sum() == 601
+    assert batch["buy"].sum() == 61
 
 
 def test_calibration_rejects_collapse_and_reversal():
     y = np.array(["loss", "win", "loss", "win"])
-    for vector in ([0.3] * 4, [0.9, 0.1] * 2, [np.nan, 0.8] * 2):
-        with pytest.raises(lc.InvalidForecast):
+    for vector in ([0.3] * 4, [0.9, 0.1] * 2):
+        with pytest.raises(lc.CollapsedForecast):
             lc._platt(np.array(vector), y, np.array([0.1, 0.9]), "model")
 
 
 def test_numeric_fallback_before_laya(dataset, tmp_path):
     features = pq.read_table(dataset / "features.parquet")
-    pairs = pa.array([f"p{i % 29}" for i in range(len(features))])
+    pairs = pa.array([f"p{i % 29}" if i >= 250 else f"train{i}" for i in range(len(features))])
     pq.write_table(features.set_column(1, "pair", pairs), dataset / "features.parquet")
+    ld.build_laya_dataset(dataset, tmp_path / "jsonl")
     out = lc.compare_dataset(dataset, tmp_path / "absent")
+    assert out == lc.numeric_dataset(dataset)
     assert out["decision"] == "insufficient data"
     assert not out["paper_replay_candidate"]
     assert out["fallback_trigger"] == "numeric_buy_pairs_lt_30"
     assert out["numeric_buy_pairs_lt_30"] == [1, 2, 3]
-    assert out["pooled"][lc.NUMERIC]["approved"] == 1800
+    assert out["pooled"][lc.NUMERIC]["approved"] == 180
     assert out["pooled"][lc.NUMERIC]["buy_pairs"] == 29
 
 
@@ -285,7 +286,7 @@ def test_policy_abstentions_preserve_paired_forecasts(dataset, tmp_path, monkeyp
     monkeypatch.setattr(lc, "_opinion", lambda features, ranges: np.zeros(len(features), bool))
     out = lc.compare_dataset(dataset, tmp_path / "absent")
     metrics = out["pooled"][lc.NUMERIC]
-    assert metrics["policy_abstentions"] == metrics["covered"] == 3000
+    assert metrics["policy_abstentions"] == metrics["covered"] == 300
     assert metrics["approved"] == 0 and metrics["coverage"] == 1
     assert out["fallback_trigger"] == "numeric_buy_pairs_lt_30"
 
@@ -307,6 +308,9 @@ def test_score_join_exact_identity_and_schema(tmp_path):
         return lc._load_scores(path, identity, {3: "a", 5: "b"})
 
     assert load([b, a]).tolist() == [0, 1]
+    path.write_text(json.dumps(a)[:-1] + ', "p_win": 1}\n')
+    with pytest.raises(lc.InvalidInput, match="duplicate JSON key"):
+        lc._load_scores(path, identity, {3: "a"})
     for records in ([a], [a, b, a], [b, a, {**a, "row_id": 9}]):
         with pytest.raises(ValueError, match="missing|duplicate|extra"):
             load(records)
@@ -325,7 +329,7 @@ def test_score_join_exact_identity_and_schema(tmp_path):
         with pytest.raises(ValueError, match="identity|schema|row_id|state_sha256"):
             load([{**a, key: value}, b])
     for p in (None, "0.1", False, 1.01, -0.001, np.nan, np.inf):
-        with pytest.raises(lc.InvalidForecast, match="p_win"):
+        with pytest.raises(lc.InvalidInput, match="p_win"):
             load([{**a, "p_win": p}, b])
 
 
@@ -409,51 +413,59 @@ def test_bootstrap_bound_must_be_strictly_positive(metrics):
         assert not out["paper_replay_candidate"]
 
 
-def write_scores(dataset, root):
-    rows, _ = ld.load_dataset(dataset)
+def test_insufficient_numeric_pairs_or_no_veto_buys(metrics):
+    metrics[1][lc.NUMERIC]["buy_pairs"] = 29
+    assert lc.promotion_check(metrics, {"ci95": [1, 2]})["decision"] == "insufficient data"
+    metrics[1][lc.NUMERIC]["buy_pairs"] = 30
+    metrics[1][lc.VETO].update(approved=0, buy_pairs=0, realized_net_bnb_per_buy=None)
+    assert lc.promotion_check(metrics, {"ci95": [1, 2]})["decision"] == "not promoted"
+
+
+def write_scores(dataset, root, numeric_path=None):
     sidecars = root / "jsonl"
-    sidecars.mkdir()
-    for fold, split in ld.h4_splits(dataset).items():
+    for fold in lc.FOLDS:
         for role in ("calibration", "valid"):
             stem = f"fold_{fold}_{role}"
             identity = {"dataset_id": dataset.name, "fold": fold, "role": role}
-            entries = [
-                {
-                    **identity,
-                    "row_id": i,
-                    "state_sha256": hashlib.sha256(ld.render_state(rows[i]).encode()).hexdigest(),
-                }
-                for i in split[role]
-            ]
             sidecar = sidecars / f"{stem}.sidecar.json"
-            sidecar.write_text(json.dumps({**identity, "rows": entries}))
+            entries = json.loads(sidecar.read_bytes())["rows"]
             for model in ("zero_shot", "tuned"):
                 path = root / "scores" / model / f"{stem}.scores.jsonl"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("w") as stream:
                     for entry in reversed(entries):
-                        p = 0.7 if rows[entry["row_id"]].label == "win" else 0.6
-                        stream.write(
-                            json.dumps({**entry, "p_win": p if model == "tuned" else 0.4}) + "\n"
-                        )
+                        score = {k: entry[k] for k in (*identity, "row_id", "state_sha256")}
+                        p = 0.7 if entry["label"] == "win" else 0.6
+                        if role == "valid" and entry["label"] == "unsellable":
+                            p = 0.7
+                        score["p_win"] = p if model == "tuned" else 0.5
+                        stream.write(json.dumps(score) + "\n")
+                meta = {
+                    **identity,
+                    **lc.LAYA_PIN,
+                    "model_tag": model,
+                    "rows": len(entries),
+                    "checkpoint_sha256": {"weights": (str(fold) if model == "tuned" else "a") * 64},
+                    "scores_sha256": ld.sha256(path),
+                    "sidecar_sha256": ld.sha256(sidecar),
+                    "max_len": 640,
+                    "device": "cuda",
+                    "dtype": "float32",
+                    "cpu_fallbacks": 0,
+                }
                 if model == "tuned":
-                    path.with_suffix(".meta.json").write_text(
-                        json.dumps(
-                            {
-                                **identity,
-                                **lc.LAYA_PIN,
-                                "model_tag": model,
-                                "rows": len(entries),
-                                "checkpoint_sha256": {"weights": f"weights-{fold}"},
-                                "scores_sha256": lc._sha256(path),
-                                "sidecar_sha256": lc._sha256(sidecar),
-                            }
-                        )
-                    )
+                    meta["fit_sha256"] = ld.sha256(sidecars / f"fold_{fold}_fit.jsonl")
+                if numeric_path:
+                    meta["numeric_report_sha256"] = ld.sha256(numeric_path)
+                    meta["jsonl_sha256"] = ld.sha256(sidecars / f"{stem}.jsonl")
+                path.with_suffix(".meta.json").write_text(json.dumps(meta))
 
 
 def test_compare_cli_paired_metrics_and_full_stream_bypass(dataset, tmp_path, capsys):
-    write_scores(dataset, tmp_path)
+    numeric_path = tmp_path / "numeric.json"
+    assert lc.main(["numeric", "--dataset", str(dataset), "--out", str(numeric_path)]) == 0
+    capsys.readouterr()
+    write_scores(dataset, tmp_path, numeric_path)
     scores = tmp_path / "scores"
     path = tmp_path / "reports" / "report.json"
     assert (
@@ -461,30 +473,40 @@ def test_compare_cli_paired_metrics_and_full_stream_bypass(dataset, tmp_path, ca
         == 0
     )
     report = json.loads(path.read_text())
-    assert json.loads(capsys.readouterr().out)["decision"] == report["decision"] == "promoted"
+    assert json.loads(capsys.readouterr().out)["decision"] == report["decision"]
+    assert report["decision"] == "paper replay candidate"
+    assert report["numeric_report_sha256"] == ld.sha256(numeric_path)
     assert report["paper_replay_candidate"] and report["protocol"] == "H4 v2"
     assert report["dataset_id"] == dataset.name
-    assert report["checkpoints"]["tuned/fold_1"] == {"weights": "weights-1"}
+    assert report["checkpoints"]["tuned/fold_1"] == {"weights": "1" * 64}
     assert report["calibration"]["1"]["tuned"]["a"] > 0
     assert report["calibration"]["1"]["numeric"]["a"] > 0
-    assert report["bootstrap"]["estimate"] == pytest.approx(60)
+    assert report["bootstrap"]["estimate"] == pytest.approx(6)
     assert report["bootstrap"]["ci95"][0] > 0
     pooled = report["pooled"]
     assert set(pooled) == set(lc.VARIANTS)
-    assert pooled["zero_shot_floor"]["brier"] == pytest.approx(0.24)
+    assert pooled["zero_shot_floor"]["brier"] == pytest.approx(0.25)
     numeric, veto = pooled[lc.NUMERIC], pooled[lc.VETO]
-    assert numeric["approved"] == 1800 and veto["approved"] == 1200
-    assert numeric["realized_net_bnb_total"] == pytest.approx(180)
-    assert veto["realized_net_bnb_total"] == pytest.approx(240)
+    assert numeric["approved"] == 180 and veto["approved"] == 120
+    assert numeric["realized_net_bnb_total"] == pytest.approx(18)
+    assert veto["realized_net_bnb_total"] == pytest.approx(24)
     for key in ("brier", "log_loss", "ece", "base_rate", "confident_wrong", "coverage"):
         assert numeric[key] == veto[key]
-    assert pooled["laya_alone"]["brier"] < numeric["brier"]
+    masks = report["action_masks"]["1"]
+    assert masks["zero_shot_buy"] == [True] * 100 + [False]
+    assert masks["laya_buy"][:5] == [True, False, True, True, False]
+    for name, count, net in (("laya_alone", 180, 12), ("zero_shot_floor", 300, 0)):
+        assert pooled[name]["approved"] == count
+        assert pooled[name]["approved_unsellable_count"] == 60
+        assert pooled[name]["realized_net_bnb_total"] == pytest.approx(net)
+    assert len(report["file_sha256"]) == 5 + 1 + 18 + 24
+    assert report["run_manifest_sha256"] == ld.sha256(tmp_path / "jsonl/manifest.json")
     assert report["action_masks"]["1"]["veto"][:5] == [True, False, False, True, False]
     sensitivity = report["sensitivity"]
     assert not sensitivity["promotion_input"] and "Rust" in sensitivity["policy"]
     assert sensitivity["pooled"]["missing_text_rows"] == 3
     assert sensitivity["pooled"]["bypassed_numeric_buys"] == 2
-    assert sensitivity["pooled"][lc.VETO]["approved"] == 1202
+    assert sensitivity["pooled"][lc.VETO]["approved"] == 122
 
 
 def test_compare_rejects_corrupt_sidecar_and_missing_scores(dataset, tmp_path):
@@ -505,3 +527,209 @@ def test_compare_rejects_corrupt_sidecar_and_missing_scores(dataset, tmp_path):
     out = lc.compare_dataset(dataset, scores)
     assert "identity mismatch" in out["reasons"][0]
     assert out["decision"] == "insufficient data"
+
+
+def assert_harness_failure(out, reason):
+    assert out["decision"] == "insufficient data"
+    assert not out["paper_replay_candidate"] and out["fallback_trigger"] is None
+    assert reason in out["reasons"][0]
+
+
+@pytest.mark.parametrize("command", ["numeric", "compare"])
+def test_report_cli_refuses_overwrite(command, dataset, tmp_path, capsys):
+    path = tmp_path / "report.json"
+    args = [command, "--dataset", str(dataset), "--out", str(path)]
+    if command == "compare":
+        args += ["--scores", str(tmp_path / "scores")]
+    assert lc.main(args) == 0
+    data = path.read_bytes()
+    report = json.loads(data)
+    assert report["run_manifest"] == json.loads((tmp_path / "jsonl/manifest.json").read_bytes())
+    assert report["dataset_id"] == dataset.name and report["protocol"] == "H4 v2"
+    assert report["gate"]["decision"] == "ready for dry-run"
+    assert report["gate"]["failures"] == report["numeric_buy_pairs_lt_30"] == []
+    assert report["fallback_trigger"] is None and not report["paper_replay_candidate"]
+    assert report["pooled"][lc.NUMERIC]["buy_pairs"] == 180
+    if command == "numeric":
+        assert report["decision"] == "numeric passed, scores pending"
+        assert report["reasons"] == []
+        assert set(report["folds"]["1"]) == {lc.NUMERIC}
+        assert report["calibration"]["1"]["numeric"]["a"] > 0
+        assert "buy" in report["action_masks"]["1"] and "sensitivity" in report
+    else:
+        assert_harness_failure(report, "numeric passed")
+    with pytest.raises(SystemExit) as exc:
+        lc.main(args)
+    assert exc.value.code and "overwrite" in capsys.readouterr().err
+    assert path.read_bytes() == data
+
+
+def test_gate_stops_before_numeric(dataset, tmp_path, monkeypatch):
+    monkeypatch.setitem(lc.MIN_ROWS, "fit", 201)
+    monkeypatch.setattr(tg, "fit", lambda *args: pytest.fail("gate failed"))
+    report = lc.numeric_dataset(dataset)
+    assert report == lc.compare_dataset(dataset, tmp_path / "scores")
+    assert report["gate"]["failures"] == report["reasons"]
+    assert_harness_failure(report, "200 < 201")
+
+
+def test_numeric_needs_only_the_manifest_in_the_corpus_directory(dataset, tmp_path):
+    corpus = tmp_path / "custom"
+    corpus.mkdir()
+    (tmp_path / "jsonl/manifest.json").rename(corpus / "manifest.json")
+    assert lc.numeric_dataset(dataset, corpus)["decision"] == "numeric passed, scores pending"
+    summary = dataset / "summary.json"
+    summary.write_bytes(summary.read_bytes() + b"\n")
+    assert_harness_failure(lc.numeric_dataset(dataset, corpus), "input_sha256")
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "input_sha256",
+        "config_sha256",
+        "range",
+        "repo_dirty",
+        "repo_commit",
+        "dataset_id",
+        "protocol",
+        "files",
+        "created_utc",
+        "missing",
+    ],
+)
+def test_bad_manifest_stops_both_commands(dataset, tmp_path, field):
+    path = tmp_path / "jsonl/manifest.json"
+    manifest = json.loads(path.read_bytes())
+    if field == "missing":
+        path.unlink()
+    else:
+        if isinstance(manifest[field], dict):
+            key = next(iter(manifest[field]))
+            manifest[field][key] = 1 if field == "range" else "0" * 64
+        else:
+            manifest[field] = True if field == "repo_dirty" else "wrong"
+        path.write_text(json.dumps(manifest))
+    out = lc.numeric_dataset(dataset)
+    assert out == lc.compare_dataset(dataset, tmp_path / "scores")
+    assert_harness_failure(out, "manifest.json")
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "scores/zero_shot/fold_3_valid.scores.meta.json",
+        "scores/tuned/fold_1_calibration.scores.meta.json",
+        "jsonl/fold_2_fit.sidecar.json",
+        "jsonl/fold_1_fit.jsonl",
+    ],
+)
+def test_missing_provenance(dataset, tmp_path, file):
+    write_scores(dataset, tmp_path)
+    path = tmp_path / file
+    path.unlink()
+    assert_harness_failure(lc.compare_dataset(dataset, tmp_path / "scores"), path.name)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("fit_sha256", None),
+        ("fit_sha256", "b" * 64),
+        ("device", "cpu"),
+        ("dtype", "fp16"),
+        ("cpu_fallbacks", 1),
+        ("cpu_fallbacks", False),
+        ("max_len", 768),
+        ("max_len", 500),
+        ("checkpoint_sha256", {}),
+        ("checkpoint_sha256", {"weights": "bad"}),
+        ("checkpoint_sha256", {"weights": "b" * 64}),
+        ("model_revision", "bad"),
+        ("numeric_report_sha256", "0" * 64),
+        ("rows", 0),
+        ("unknown", True),
+    ],
+)
+def test_invalid_meta(dataset, tmp_path, field, value):
+    write_scores(dataset, tmp_path)
+    path = tmp_path / "scores/tuned/fold_2_valid.scores.meta.json"
+    meta = json.loads(path.read_bytes())
+    if value is None:
+        del meta[field]
+    else:
+        meta[field] = value
+    path.write_text(json.dumps(meta))
+    assert_harness_failure(lc.compare_dataset(dataset, tmp_path / "scores"), path.name)
+
+
+def test_floor_checkpoint_must_match_across_folds(dataset, tmp_path):
+    write_scores(dataset, tmp_path)
+    for path in (tmp_path / "scores/zero_shot").glob("fold_3_*.meta.json"):
+        meta = json.loads(path.read_bytes())
+        meta["checkpoint_sha256"] = {"weights": "b" * 64}
+        path.write_text(json.dumps(meta))
+    assert_harness_failure(lc.compare_dataset(dataset, tmp_path / "scores"), "checkpoint")
+
+
+@pytest.mark.parametrize("problem", ["state", "row", "garbage", "valid", "calibration", "extra"])
+def test_corrupt_corpus(dataset, tmp_path, problem):
+    write_scores(dataset, tmp_path)
+    role = problem if problem in ("valid", "calibration") else "fit"
+    root = tmp_path / "jsonl"
+    path = root / f"fold_1_{role}.jsonl"
+    sidecar = path.with_suffix(".sidecar.json")
+    data = json.loads(sidecar.read_bytes())
+    if problem in ("state", "extra"):
+        content = path.read_text()
+        if problem == "state":
+            content = content.replace("token_name=Name", "token_name=Other")
+        else:
+            content += content.splitlines(keepends=True)[0]
+        path.write_text(content)
+        data["jsonl_sha256"] = ld.sha256(path)
+        sidecar.write_text(json.dumps(data))
+        manifest = json.loads((root / "manifest.json").read_bytes())
+        manifest["folds"]["1"]["fit"].update(
+            jsonl_sha256=data["jsonl_sha256"], sidecar_sha256=ld.sha256(sidecar)
+        )
+        (root / "manifest.json").write_text(json.dumps(manifest))
+        for meta in (tmp_path / "scores/tuned").glob("fold_1_*.meta.json"):
+            meta.write_text(
+                json.dumps({**json.loads(meta.read_bytes()), "fit_sha256": data["jsonl_sha256"]})
+            )
+    elif problem == "row":
+        data["rows"][0] = data["rows"][1]
+        sidecar.write_text(json.dumps(data))
+    else:
+        path.write_text("garbage")
+    assert_harness_failure(lc.compare_dataset(dataset, tmp_path / "scores"), path.stem)
+
+
+@pytest.mark.parametrize("p", ["bad", 0.4, "reverse"])
+def test_malformed_scores_vs_tuned_collapse(dataset, tmp_path, p):
+    write_scores(dataset, tmp_path)
+    path = tmp_path / "scores/tuned/fold_1_calibration.scores.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in records:
+        row["p_win"] = 1 - row["p_win"] if p == "reverse" else p
+    path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    meta = path.with_suffix(".meta.json")
+    meta.write_text(json.dumps({**json.loads(meta.read_bytes()), "scores_sha256": ld.sha256(path)}))
+    out = lc.compare_dataset(dataset, tmp_path / "scores")
+    if p == "bad":
+        assert_harness_failure(out, "p_win")
+    else:
+        assert out["decision"] == "insufficient data"
+        assert out["fallback_trigger"] == "invalid_or_collapsed_scores"
+
+
+@pytest.mark.parametrize("invalid", [np.inf, np.nan])
+def test_nonfinite_fit_input_is_a_harness_error(dataset, tmp_path, invalid):
+    path = dataset / "features.parquet"
+    table = pq.read_table(path)
+    column = table["age_blocks"].to_pylist()
+    column[0] = invalid
+    pq.write_table(table.set_column(5, "age_blocks", pa.array(column)), path)
+    ld.build_laya_dataset(dataset, tmp_path / "jsonl")
+    assert_harness_failure(lc.compare_dataset(dataset, tmp_path / "scores"), "nonfinite fit")
