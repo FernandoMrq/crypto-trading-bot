@@ -5,15 +5,20 @@ environment's python (tests use fakes and need no Laya). It never downloads anyt
 only loads a private checkpoint copy that has a verified manifest.
 
     python laya_runner.py manifest --model-dir D --out M.json [--expected fold_N.manifest.json]
-    python laya_runner.py plan-lengths --jsonl-dir J --model-dir D --manifest M.json
-    python laya_runner.py dry-run --jsonl-dir J --model-dir D --manifest M.json --fold N
-    python laya_runner.py score --jsonl-dir J --model-dir D --manifest M.json --fold N \\
-        --model-tag zero_shot|tuned --scores-root S [--device cuda]
+    python laya_runner.py plan-lengths --jsonl-dir J --model-dir D --manifest M.json \\
+        --numeric-report R.json
+    python laya_runner.py dry-run --jsonl-dir J --model-dir D --manifest M.json \\
+        --numeric-report R.json --fold N
+    python laya_runner.py score --jsonl-dir J --model-dir D --manifest M.json \\
+        --numeric-report R.json --fold N --model-tag zero_shot|tuned --scores-root S \\
+        [--device cpu|cuda|cuda:0]
 
 ``manifest`` accepts either an ``hf download --revision <pin> --local-dir D`` copy (base) or a
 copy that matches the manifest the Kaggle recipe saved (tuned). ``score`` writes
 ``S/<model_tag>/fold_N_{calibration,valid}.scores.jsonl`` plus ``.scores.meta.json``; each score
 line is ``{"dataset_id", "fold", "role", "row_id", "state_sha256", "p_win"}`` in sidecar order.
+Every command that reads the corpus first needs the ``laya_compare.py numeric`` report to pass.
+Scoring stops before writing if Laya is not on the requested device or fell back to the CPU.
 """
 
 from __future__ import annotations
@@ -40,6 +45,9 @@ SCORED_ROLES = ("calibration", "valid")
 MODEL_TAGS = ("zero_shot", "tuned")
 TRAIN = {"calib_frac": 0, "seed": 0, "epochs": 4, "micro_batch": 4, "grad_accum": 16}
 QUESTION_ID = "outcome"
+PROTOCOL = "H4 v2"
+NUMERIC_PASSED = "numeric passed, scores pending"
+GATE_PASSED = "ready for dry-run"
 # Copy of laya_dataset.QUESTION: the Laya environment has no pyarrow to import it from.
 QUESTION = {
     "type": "choice",
@@ -230,6 +238,34 @@ def load_corpus(jsonl_dir: Path) -> dict[tuple[int, str], RoleData]:
     return corpus
 
 
+# --- numeric-first gate -------------------------------------------------------------------
+
+
+def load_numeric_report(path: Path, dataset_id: str) -> str:
+    """sha256 of a ``laya_compare.py numeric`` report that lets Laya run on ``dataset_id``."""
+    data = Path(path).read_bytes()
+    report = json.loads(data)
+    if not isinstance(report, dict):
+        raise RunnerError(f"{path}: not a numeric report")
+    gate = report.get("gate")
+    checks = {
+        "protocol": report.get("protocol") == PROTOCOL,
+        "dataset_id": report.get("dataset_id") == dataset_id,
+        "decision": report.get("decision") == NUMERIC_PASSED,
+        "gate": isinstance(gate, dict)
+        and gate.get("decision") == GATE_PASSED
+        and gate.get("failures") == [],
+        "fallback_trigger": "fallback_trigger" in report and report["fallback_trigger"] is None,
+        "numeric_buy_pairs_lt_30": report.get("numeric_buy_pairs_lt_30") == [],
+    }
+    wrong = [name for name, ok in checks.items() if not ok]
+    if wrong:
+        raise RunnerError(
+            f"{path}: no numeric pass for dataset {dataset_id} (wrong: {', '.join(wrong)})"
+        )
+    return hashlib.sha256(data).hexdigest()
+
+
 # --- Laya adapters ------------------------------------------------------------------------
 
 
@@ -267,7 +303,7 @@ class LayaEncoder:
         return len(encode_text(self.tok, text, add_special_tokens=False)["input_ids"])
 
 
-def load_agent(model_dir: Path, device: str | None):
+def load_agent(model_dir: Path, device: str):
     _require_laya()
     from laya.agent import Agent
 
@@ -309,6 +345,22 @@ def plan_lengths(encoder, states) -> LengthPlan:
                 raise RunnerError(f"the encoder does not support max_len={max_len}")
             return LengthPlan(max_len, tokens, max_len - room + tokens, len(unique), longest)
     raise RunnerError(f"a state has {tokens} tokens and does not fit in max_len={MAX_LENS[-1]}")
+
+
+def _runtime(agent, requested: str) -> tuple[str, str]:
+    """Actual ``(device, dtype)``. Laya falls back to the CPU on its own, so never assume."""
+    device = str(getattr(agent, "device", ""))
+    kind, _, index = requested.partition(":")
+    actual_kind, _, actual_index = device.partition(":")
+    if actual_kind != kind or actual_index not in ({index} if index else {"", "0"}):
+        raise RunnerError(f"asked for device {requested}, Laya is on {device or 'unknown'}")
+    dtype = getattr(agent, "dtype", None)
+    if dtype is None or not str(dtype):
+        raise RunnerError("Laya does not report its dtype")
+    fallbacks = getattr(agent, "cpu_fallback_count", None)
+    if fallbacks != 0:
+        raise RunnerError(f"Laya reports {fallbacks} CPU fallbacks; nothing is kept")
+    return device, str(dtype)
 
 
 def _predict(agent, state: str, max_len: int) -> tuple[dict, float]:
@@ -368,7 +420,8 @@ def score_fold(
     fold: int,
     model_tag: str,
     scores_root: Path,
-    device: str | None = None,
+    numeric_report: Path,
+    device: str = "cpu",
 ) -> list[Path]:
     """Score calibration and valid of one fold. Zero-shot and tuned share every step."""
     if model_tag not in MODEL_TAGS:
@@ -383,9 +436,8 @@ def score_fold(
     model_dir = require_private_dir(model_dir)
     manifest = verify_manifest(model_dir, manifest_path)
     corpus = load_corpus(jsonl_dir)
-    plan = plan_lengths(
-        LayaEncoder(model_dir), (i.state for d in corpus.values() for i in d.items)
-    )
+    numeric_sha256 = load_numeric_report(numeric_report, corpus[fold, "fit"].dataset_id)
+    plan = plan_lengths(LayaEncoder(model_dir), (i.state for d in corpus.values() for i in d.items))
     config = json.loads((model_dir / "rl_agent_config.json").read_text(encoding="utf-8-sig"))
     if model_tag == "tuned":
         # A checkpoint of another fold was trained on rows this fold validates on.
@@ -399,13 +451,18 @@ def score_fold(
     elif "fold" in manifest:
         raise RunnerError("zero_shot needs the base checkpoint, not a fine-tuned one")
     agent = load_agent(model_dir, device)
+    runtime = _runtime(agent, device)
     longest, _ = _predict(agent, plan.longest_state, plan.max_len)
+    if _runtime(agent, device) != runtime:
+        raise RunnerError("Laya changed device or dtype on the longest forward")
     if longest["usage"]["input_tokens"] != plan.longest_sequence:
         raise RunnerError("the longest forward does not match the planned length")
     if not all(corpus[fold, role].items for role in outputs):
         raise RunnerError(f"fold {fold} has a scored role with no rows")
     # Score both roles before writing either, so a failed run leaves nothing to clean up.
     scored = {role: score_role(agent, corpus[fold, role], plan) for role in outputs}
+    if _runtime(agent, device) != runtime:
+        raise RunnerError("Laya changed device or dtype while scoring")
     for role, path in outputs.items():
         data = corpus[fold, role]
         records, seconds = scored[role]
@@ -432,11 +489,15 @@ def score_fold(
             "elapsed_s": sum(seconds),
             "latency_p50_ms": _percentile_ms(seconds, 0.50),
             "latency_p95_ms": _percentile_ms(seconds, 0.95),
-            "device": str(getattr(agent, "device", device)),
-            "cpu_fallbacks": getattr(agent, "cpu_fallback_count", 0),
+            "device": runtime[0],
+            "dtype": runtime[1],
+            "cpu_fallbacks": 0,  # _runtime refuses anything else
+            "numeric_report_sha256": numeric_sha256,
             "scores_path": str(path.resolve()),
             "scores_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         }
+        if model_tag == "tuned":
+            meta["fit_sha256"] = manifest["fit_sha256"]  # equals the fit file, checked above
         atomic_write(
             path.with_suffix(".meta.json"), json.dumps(meta, indent=2, sort_keys=True) + "\n"
         )
@@ -469,13 +530,14 @@ def main(argv: list[str] | None = None) -> int:
         if name != "manifest":
             command.add_argument("--jsonl-dir", type=Path, required=True)
             command.add_argument("--manifest", type=Path, required=True)
+            command.add_argument("--numeric-report", type=Path, required=True)
     commands["manifest"].add_argument("--out", type=Path, required=True)
     commands["manifest"].add_argument("--expected", type=Path)
     for name in ("dry-run", "score"):
         commands[name].add_argument("--fold", type=int, choices=FOLDS, required=True)
     commands["score"].add_argument("--model-tag", choices=MODEL_TAGS, required=True)
     commands["score"].add_argument("--scores-root", type=Path, required=True)
-    commands["score"].add_argument("--device")
+    commands["score"].add_argument("--device", default="cpu")
     args = parser.parse_args(argv)
     # Set before transformers or huggingface_hub are imported: nothing is ever fetched.
     os.environ["HF_HUB_OFFLINE"] = os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -490,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.fold,
                 args.model_tag,
                 args.scores_root,
+                args.numeric_report,
                 args.device,
             )
             report = {"scores": [str(p) for p in paths]}
@@ -497,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
             model_dir = require_private_dir(args.model_dir)
             verify_manifest(model_dir, args.manifest)
             corpus = load_corpus(args.jsonl_dir)
+            load_numeric_report(args.numeric_report, corpus[1, "fit"].dataset_id)
             plan = plan_lengths(
                 LayaEncoder(model_dir), (i.state for d in corpus.values() for i in d.items)
             )

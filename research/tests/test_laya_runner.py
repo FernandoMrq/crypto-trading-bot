@@ -43,13 +43,18 @@ class FakeEncoder:
 
 class FakeAgent:
     device = "cpu"
+    dtype = "torch.float32"
+    cpu_fallback_count = 0
+    extra_tokens = 0
 
     def __init__(self, p_win=0.25, truncated=False):
         self.p_win, self.truncated, self.calls = p_win, truncated, []
+        self.after = {}  # call number -> runtime attributes that change during that forward
 
     def predict_batch(self, states, questions, max_len):
         self.calls.append((states, questions, max_len))
-        tokens = len(states[0].split())
+        self.__dict__.update(self.after.get(len(self.calls), {}))
+        tokens = len(states[0].split()) + self.extra_tokens
         return [
             {
                 "answers": {"outcome": {"probabilities": {"win": self.p_win}}},
@@ -128,24 +133,52 @@ def write_manifest(path: Path, model_dir: Path, **extra) -> Path:
     return path
 
 
+def write_numeric(path: Path, drop: str = "", **edits) -> Path:
+    report = {
+        "protocol": "H4 v2",
+        "dataset_id": DATASET_ID,
+        "decision": "numeric passed, scores pending",
+        "gate": {"decision": "ready for dry-run", "failures": []},
+        "fallback_trigger": None,
+        "numeric_buy_pairs_lt_30": [],
+        "paper_replay_candidate": False,
+        **edits,
+    }
+    report.pop(drop, None)
+    path.write_text(json.dumps(report))
+    return path
+
+
+def write_base(path: Path) -> Path:
+    """A base checkpoint as ``manifest`` leaves it: tokenizer config already normalised."""
+    write_checkpoint(path)
+    (path / "tokenizer" / "tokenizer_config.json").write_text("fixed")
+    return path
+
+
 @pytest.fixture
 def study(tmp_path, monkeypatch):
     jsonl = write_corpus(tmp_path / "jsonl")
     base = write_checkpoint(tmp_path / "base")
     agent = FakeAgent()
+    devices = []
     monkeypatch.setattr(runner, "LayaEncoder", FakeEncoder)
-    monkeypatch.setattr(runner, "load_agent", lambda model_dir, device: agent)
+    monkeypatch.setattr(
+        runner, "load_agent", lambda model_dir, device: devices.append(device) or agent
+    )
     return types.SimpleNamespace(
         jsonl=jsonl,
         base=base,
         manifest=write_manifest(tmp_path / "base.manifest.json", base),
         scores=tmp_path / "scores",
         agent=agent,
+        devices=devices,
+        numeric=write_numeric(tmp_path / "numeric.json"),
         tmp=tmp_path,
     )
 
 
-def score(study, tag="zero_shot", model=None, manifest=None, fold=1):
+def score(study, tag="zero_shot", model=None, manifest=None, fold=1, **device):
     return runner.score_fold(
         study.jsonl,
         model or study.base,
@@ -153,7 +186,15 @@ def score(study, tag="zero_shot", model=None, manifest=None, fold=1):
         fold,
         tag,
         study.scores,
+        study.numeric,
+        **device,
     )
+
+
+def cli(study, command, *extra):
+    args = [command, "--jsonl-dir", str(study.jsonl), "--model-dir", str(study.base)]
+    args += ["--manifest", str(study.manifest), "--numeric-report", str(study.numeric)]
+    return runner.main([*args, *extra])
 
 
 def test_frozen_constants_match_the_dataset_builder_and_the_recipe():
@@ -335,6 +376,10 @@ def test_scores_follow_the_sidecar_schema_and_prompts_carry_no_labels(study):
     assert meta["encoded_max"] == HEAD + meta["longest_state_tokens"]
     assert 0 <= meta["latency_p50_ms"] <= meta["latency_p95_ms"]
     assert meta["model_revision"] == runner.MODEL_REVISION
+    runtime = (meta["device"], meta["dtype"], meta["cpu_fallbacks"])
+    assert runtime == ("cpu", "torch.float32", 0) and study.devices == ["cpu"]
+    assert "fit_sha256" not in meta
+    assert meta["numeric_report_sha256"] == runner.sha256_file(study.numeric)
     with pytest.raises(runner.RunnerError, match="written once"):
         score(study)
 
@@ -347,9 +392,11 @@ def test_floor_and_tuned_use_the_same_max_len_and_tuned_is_bound_to_its_fold(stu
     tuned = write_checkpoint(study.tmp / "tuned", max_len=768)
     manifest = write_manifest(study.tmp / "tuned.json", tuned, fold=1, fit_sha256=fit_sha)
     study.agent.calls.clear()
-    score(study, "tuned", tuned, manifest)
+    paths = score(study, "tuned", tuned, manifest)
     assert study.agent.calls == floor
     assert {call[2] for call in floor} == {768}
+    for path in paths:
+        assert json.loads(path.with_suffix(".meta.json").read_text())["fit_sha256"] == fit_sha
     with pytest.raises(runner.RunnerError, match="not trained on this fold"):
         score(study, "tuned", tuned, manifest, fold=2)
     with pytest.raises(runner.RunnerError, match="base checkpoint"):
@@ -389,6 +436,127 @@ def test_a_truncated_forward_writes_nothing(study):
     assert not study.scores.exists()
 
 
+# --- runtime ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("requested", "actual", "ok"),
+    [
+        ("cpu", "cpu", True),
+        ("cuda", "cuda", True),
+        ("cuda", "cuda:0", True),
+        ("cuda:1", "cuda:1", True),
+        ("cuda", "cpu", False),
+        ("cpu", "cuda", False),
+        ("cuda", "cuda:1", False),
+        ("cuda:1", "cuda:0", False),
+        ("cuda:0", "cuda", False),
+    ],
+)
+def test_scoring_needs_the_requested_device(study, requested, actual, ok):
+    study.agent.device = actual
+    if ok:
+        paths = score(study, device=requested)
+        assert json.loads(paths[0].with_suffix(".meta.json").read_text())["device"] == actual
+        assert study.devices == [requested]
+    else:
+        with pytest.raises(runner.RunnerError, match="asked for device"):
+            score(study, device=requested)
+        assert not study.scores.exists() and not study.agent.calls
+
+
+@pytest.mark.parametrize("call", [0, 1, 5])  # at load, on the longest forward, on the last row
+def test_a_cpu_fallback_writes_nothing(study, call):
+    if call:
+        study.agent.after = {call: {"cpu_fallback_count": 1}}
+    else:
+        study.agent.cpu_fallback_count = 1
+    with pytest.raises(runner.RunnerError, match="CPU fallbacks"):
+        score(study)
+    assert len(study.agent.calls) == call and not study.scores.exists()
+
+
+@pytest.mark.parametrize("dtype", [None, ""])
+def test_scoring_needs_a_reported_dtype(study, dtype):
+    study.agent.dtype = dtype
+    with pytest.raises(runner.RunnerError, match="dtype"):
+        score(study)
+    assert not study.scores.exists()
+
+
+@pytest.mark.parametrize("call", [1, 3])
+def test_a_precision_change_writes_nothing(study, call):
+    study.agent.after = {call: {"dtype": "torch.float16"}}
+    with pytest.raises(runner.RunnerError, match="changed device or dtype"):
+        score(study)
+    assert not study.scores.exists()
+
+
+def test_a_longest_forward_of_another_length_writes_nothing(study):
+    study.agent.extra_tokens = 1
+    with pytest.raises(runner.RunnerError, match="planned length"):
+        score(study)
+    assert not study.scores.exists()
+
+
+def test_a_scored_role_without_rows_writes_nothing(study):
+    write_role(study.jsonl, 1, "valid", [])
+    with pytest.raises(runner.RunnerError, match="no rows"):
+        score(study)
+    assert not study.scores.exists()
+
+
+# --- numeric-first gate -------------------------------------------------------------------
+
+NOT_PASSED = [
+    {"protocol": "H4 v1"},
+    {"dataset_id": "other"},
+    {"decision": "insufficient data"},
+    {"gate": {"decision": "insufficient data", "failures": []}},
+    {"gate": {"decision": "ready for dry-run", "failures": ["fold 1: fit"]}},
+    {"gate": None},
+    {"fallback_trigger": "numeric_buy_pairs_lt_30"},
+    {"drop": "fallback_trigger"},
+    {"numeric_buy_pairs_lt_30": [2]},
+    {"drop": "numeric_buy_pairs_lt_30"},
+]
+
+
+@pytest.mark.parametrize("edit", NOT_PASSED)
+def test_numeric_report_must_show_a_pass_for_this_dataset(tmp_path, edit):
+    path = write_numeric(tmp_path / "numeric.json")
+    assert runner.load_numeric_report(path, DATASET_ID) == runner.sha256_file(path)
+    with pytest.raises(runner.RunnerError, match="no numeric pass"):
+        runner.load_numeric_report(write_numeric(path, **edit), DATASET_ID)
+
+
+@pytest.mark.parametrize(
+    ("command", "extra"),
+    [
+        ("plan-lengths", []),
+        ("dry-run", ["--fold", "1"]),
+        ("score", ["--fold", "1", "--model-tag", "zero_shot", "--scores-root", "unused"]),
+    ],
+)
+def test_commands_refuse_without_a_numeric_pass(study, monkeypatch, capsys, command, extra):
+    def never(*args, **kwargs):
+        raise AssertionError("Laya must not be reached")
+
+    for name in ("LayaEncoder", "load_agent", "laya_train"):
+        monkeypatch.setattr(runner, name, never)
+    write_numeric(study.numeric, dataset_id="other")
+    assert cli(study, command, *extra) == 1
+    assert "no numeric pass" in capsys.readouterr().err
+    study.numeric.unlink()
+    assert cli(study, command, *extra) == 1
+
+
+def test_score_command_defaults_to_the_cpu(study):
+    extra = ["--fold", "1", "--model-tag", "zero_shot", "--scores-root", str(study.scores)]
+    assert cli(study, "score", *extra) == 0
+    assert study.devices == ["cpu"]
+
+
 # --- dry-run ------------------------------------------------------------------------------
 
 
@@ -419,12 +587,8 @@ def test_dry_run_takes_only_the_fit_file_with_the_frozen_config(study, monkeypat
         }
 
     monkeypatch.setattr(runner, "laya_train", lambda: (FakeTrainConfig, dry_run))
-    args = ["dry-run", "--jsonl-dir", str(study.jsonl), "--model-dir", str(study.base)]
-    args += ["--manifest", str(study.manifest), "--fold", "2"]
-    assert runner.main(args) == 0
-    assert calls == [
-        (str(study.jsonl / "fold_2_fit.jsonl"), FakeTrainConfig(0, 0, 4, 4, 16, 640))
-    ]
+    assert cli(study, "dry-run", "--fold", "2") == 0
+    assert calls == [(str(study.jsonl / "fold_2_fit.jsonl"), FakeTrainConfig(0, 0, 4, 4, 16, 640))]
     report = json.loads(capsys.readouterr().out)
     assert report == {
         "fold": 2,
@@ -435,13 +599,12 @@ def test_dry_run_takes_only_the_fit_file_with_the_frozen_config(study, monkeypat
         "max_len": 640,
     }
     with pytest.raises(SystemExit):
-        runner.main([*args, "--eval", str(study.jsonl / "fold_2_valid.jsonl")])
+        cli(study, "dry-run", "--fold", "2", "--eval", str(study.jsonl / "fold_2_valid.jsonl"))
     assert len(calls) == 1
 
 
 def test_plan_lengths_command(study, capsys):
-    args = ["plan-lengths", "--jsonl-dir", str(study.jsonl), "--model-dir", str(study.base)]
-    assert runner.main([*args, "--manifest", str(study.manifest)]) == 0
+    assert cli(study, "plan-lengths") == 0
     report = json.loads(capsys.readouterr().out)
     assert report["max_len"] == 640 and len(report["rows"]) == 9
 
@@ -449,10 +612,28 @@ def test_plan_lengths_command(study, capsys):
 # --- Kaggle recipe ------------------------------------------------------------------------
 
 
-def staged(tmp_path: Path) -> Path:
-    out = tmp_path / "stage"
-    recipe.stage(write_corpus(tmp_path / "jsonl"), out, "owner/laya-h4-fit", 640)
-    return out
+def stage_args(tmp_path: Path) -> dict:
+    base = write_base(tmp_path / "local-base")
+    return {
+        "jsonl_dir": write_corpus(tmp_path / "jsonl"),
+        "out": tmp_path / "stage",
+        "dataset_id": "owner/laya-h4-fit",
+        "max_len": 640,
+        "numeric_report": write_numeric(tmp_path / "numeric.json"),
+        "base_manifest": write_manifest(tmp_path / "local-base.manifest.json", base),
+    }
+
+
+def staged(tmp_path: Path, **options) -> Path:
+    args = {**stage_args(tmp_path), **options}
+    recipe.stage(**args)
+    return args["out"]
+
+
+def edit_json(path: Path, drop: str = "", **edits) -> None:
+    data = {**json.loads(path.read_text()), **edits}
+    data.pop(drop, None)
+    path.write_text(json.dumps(data))
 
 
 def test_stage_uploads_only_fit_files_and_stays_private(tmp_path):
@@ -460,31 +641,158 @@ def test_stage_uploads_only_fit_files_and_stays_private(tmp_path):
     assert {p.name for p in (out / "dataset").iterdir()} == recipe.DATASET_FILES
     meta = json.loads((out / "kernel" / "kernel-metadata.json").read_text())
     assert meta["is_private"] is True and meta["dataset_sources"] == ["owner/laya-h4-fit"]
-    remote = tmp_path / "remote.json"
-    remote.write_text(json.dumps({"info": {"isPrivate": True}}))
-    recipe.preflight(out, remote_dataset=remote)
-    remote.write_text(json.dumps({"info": {}}))  # the CLI omits false fields
-    with pytest.raises(recipe.RecipeError, match="private"):
-        recipe.preflight(out, remote_dataset=remote)
-    with pytest.raises(recipe.RecipeError, match="private"):
-        recipe.preflight(out, remote_kernel=remote)
+    inputs = json.loads((out / "dataset" / "inputs.json").read_text())
+    assert inputs.keys() == recipe.INPUT_KEYS and inputs["oom_retry_used"] is False
+    assert inputs["numeric_report_sha256"] == runner.sha256_file(tmp_path / "numeric.json")
+    local = tmp_path / "local-base.manifest.json"
+    assert inputs["base_manifest_sha256"] == runner.sha256_file(local)
+    assert inputs["base_files"] == json.loads(local.read_text())["files"]
 
 
-@pytest.mark.parametrize("problem", ["extra_file", "secret", "public", "changed"])
+def test_stage_writes_harmless_placeholders_under_the_same_ids(tmp_path):
+    out = staged(tmp_path)
+    data, kernel = out / "privacy" / "dataset", out / "privacy" / "kernel"
+    assert {p.name for p in data.iterdir()} == {"placeholder.txt", "dataset-metadata.json"}
+    real = (out / "dataset" / "dataset-metadata.json").read_text()
+    assert (data / "dataset-metadata.json").read_text() == real
+    meta = json.loads((kernel / "kernel-metadata.json").read_text())
+    real = json.loads((out / "kernel" / "kernel-metadata.json").read_text())
+    assert meta["id"] == real["id"] and meta["is_private"] is True
+    assert not (meta["enable_gpu"] or meta["enable_internet"] or "machine_shape" in meta)
+    assert not any(value for key, value in meta.items() if key.endswith("_sources"))
+    assert (kernel / meta["code_file"]).read_text() == recipe.PLACEHOLDER_SCRIPT
+
+
+@pytest.mark.parametrize("edit", [{"dataset_id": "other"}, {"numeric_buy_pairs_lt_30": [1]}])
+def test_stage_refuses_without_a_numeric_pass(tmp_path, edit):
+    args = stage_args(tmp_path)
+    write_numeric(args["numeric_report"], **edit)
+    with pytest.raises(runner.RunnerError, match="no numeric pass"):
+        recipe.stage(**args)
+    assert not args["out"].exists()
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"revision": "0" * 40},
+        {"files": {}},
+        {"files": {"model.safetensors": "short"}},
+        {"fold": 1},
+        {"fit_sha256": "0" * 64},
+    ],
+)
+def test_stage_refuses_another_base_manifest(tmp_path, edit):
+    args = stage_args(tmp_path)
+    edit_json(args["base_manifest"], **edit)
+    with pytest.raises(recipe.RecipeError, match="base-manifest"):
+        recipe.stage(**args)
+    assert not args["out"].exists()
+
+
+def test_stage_command_needs_both_proofs_and_carries_the_used_retry(tmp_path):
+    args = stage_args(tmp_path)
+    argv = ["stage", "--jsonl-dir", str(args["jsonl_dir"]), "--out", str(args["out"])]
+    argv += ["--dataset-id", args["dataset_id"], "--max-len", "640"]
+    proofs = ["--numeric-report", str(args["numeric_report"])]
+    proofs += ["--base-manifest", str(args["base_manifest"])]
+    for missing in (proofs[:2], proofs[2:]):
+        with pytest.raises(SystemExit):
+            recipe.main(argv + missing)
+    assert recipe.main([*argv, *proofs, "--oom-retry-used"]) == 0
+    assert json.loads((args["out"] / "dataset" / "inputs.json").read_text())["oom_retry_used"]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "extra_file",
+        "secret",
+        "public",
+        "changed",
+        "placeholder_script",
+        "placeholder_data",
+        "placeholder_gpu",
+        "missing_placeholder",
+    ],
+)
 def test_preflight_refuses(tmp_path, problem):
     out = staged(tmp_path)
     fit = out / "dataset" / "fold_1_fit.jsonl"
+    privacy = out / "privacy"
     if problem == "extra_file":
         (out / "dataset" / "fold_1_valid.jsonl").write_text("{}\n")
     elif problem == "secret":
         fit.write_text(fit.read_text().replace("w w", "hf_" + "a" * 34, 1))
     elif problem == "changed":
         fit.write_text(fit.read_text().replace("w w", "w x", 1))
+    elif problem == "public":
+        edit_json(out / "kernel" / "kernel-metadata.json", is_private=False)
+    elif problem == "placeholder_script":
+        (privacy / "kernel" / "placeholder.py").write_text("import torch\n")
+    elif problem == "placeholder_data":
+        (privacy / "dataset" / "placeholder.txt").write_text(fit.read_text())
+    elif problem == "placeholder_gpu":
+        edit_json(privacy / "kernel" / "kernel-metadata.json", enable_gpu=True)
     else:
-        path = out / "kernel" / "kernel-metadata.json"
-        path.write_text(path.read_text().replace('"is_private": true', '"is_private": false'))
+        (privacy / "dataset" / "placeholder.txt").unlink()
     with pytest.raises(recipe.RecipeError):
         recipe.preflight(out)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"oom_retry_used": "no"},
+        {"oom_retry_used": 0},
+        {"max_len": 640.0},
+        {"prior_gpu_seconds": -1},
+        {"prior_gpu_seconds": "0"},
+        {"base_files": {}},
+        {"base_files": {"model.safetensors": "x"}},
+        {"base_manifest_sha256": None},
+        {"numeric_report_sha256": "x"},
+        {"fit_sha256": {}},
+        {"note": "extra"},
+        {"drop": "numeric_report_sha256"},
+    ],
+)
+def test_preflight_validates_inputs_types(tmp_path, edit):
+    out = staged(tmp_path)
+    edit_json(out / "dataset" / "inputs.json", **edit)
+    with pytest.raises(recipe.RecipeError, match="inputs.json"):
+        recipe.preflight(out)
+
+
+def test_preflight_needs_kaggle_to_report_both_as_private(tmp_path, capsys):
+    out = staged(tmp_path)
+    remote = tmp_path / "remote.json"
+
+    def check(flag, data):
+        remote.write_text(json.dumps(data))
+        recipe.preflight(out, **{flag: remote})
+
+    info = {"datasetSlug": "laya-h4-fit", "ownerUser": "owner", "isPrivate": True}
+    check("remote_dataset", {"info": info})
+    check("remote_kernel", {"id": "owner/laya-h4-fit-train", "is_private": True})
+    for data in (
+        {},
+        {"info": {**info, "datasetSlug": "another"}},
+        {"info": {k: v for k, v in info.items() if k != "isPrivate"}},  # the CLI omits false
+    ):
+        with pytest.raises(recipe.RecipeError, match="private"):
+            check("remote_dataset", data)
+    for data in (
+        {},
+        {"id": "owner/laya-h4-fit-train", "is_private": False},
+        {"id": "owner/another", "is_private": True},
+    ):
+        with pytest.raises(recipe.RecipeError, match="private"):
+            check("remote_kernel", data)
+    for flag in ("--remote-dataset", "--remote-kernel"):
+        argv = ["preflight", "--stage", str(out), flag, str(tmp_path / "not-downloaded.json")]
+        assert recipe.main(argv) == 1
+    assert "preflight ok" not in capsys.readouterr().out
 
 
 class Clock:
@@ -506,26 +814,43 @@ def fake_training(clock, codes, seconds=3600):
 
 
 def test_folds_run_in_order_and_one_oom_retries_at_2x32():
-    clock, report = Clock(), {}
+    clock, report, updates = Clock(), {}, []
     train, calls = fake_training(clock, [0, recipe.OOM_EXIT])
-    recipe.run_folds(train, report, clock=clock)
+
+    def on_update():
+        updates.append((len(report["attempts"]), report["oom_retry_used"], report["gpu_seconds"]))
+
+    recipe.run_folds(train, report, on_update=on_update, clock=clock)
     assert [c[:3] for c in calls] == [(1, 4, 16), (2, 4, 16), (2, 2, 32), (3, 2, 32)]
     assert [c[3] for c in calls] == [9 * 3600 - 3600 * i for i in range(4)]
     assert report["gpu_seconds"] == 4 * 3600
     assert [a["outcome"] for a in report["attempts"]] == ["ok", "oom", "ok", "ok"]
+    assert updates == [(1, False, 3600), (2, True, 7200), (3, True, 10800), (4, True, 14400)]
 
 
 @pytest.mark.parametrize("codes", [[recipe.OOM_EXIT, recipe.OOM_EXIT], [1]])
 def test_second_oom_or_any_error_stops(codes):
-    clock, report = Clock(), {}
+    clock, report, updates = Clock(), {}, []
     train, calls = fake_training(clock, list(codes))
     with pytest.raises(recipe.RecipeError, match="failed"):
-        recipe.run_folds(train, report, clock=clock)
-    assert len(calls) == len(codes) and report["gpu_seconds"] == 3600 * len(codes)
+        recipe.run_folds(train, report, on_update=lambda: updates.append(1), clock=clock)
+    assert len(calls) == len(codes) == len(updates)
+    assert report["gpu_seconds"] == 3600 * len(codes)
+
+
+def test_a_used_oom_retry_starts_at_2x32_with_no_retry_left():
+    clock, report = Clock(), {}
+    train, calls = fake_training(clock, [])
+    recipe.run_folds(train, report, oom_retry_used=True, clock=clock)
+    assert [c[:3] for c in calls] == [(1, 2, 32), (2, 2, 32), (3, 2, 32)]
+    train, calls = fake_training(clock, [recipe.OOM_EXIT])
+    with pytest.raises(recipe.RecipeError, match="failed"):
+        recipe.run_folds(train, report, oom_retry_used=True, clock=clock)
+    assert len(calls) == 1 and report["oom_retry_used"] is True
 
 
 def test_the_cap_counts_earlier_runs_and_timeouts():
-    clock, report = Clock(), {}
+    clock, report, updates = Clock(), {}, []
     train, calls = fake_training(clock, [])
     with pytest.raises(recipe.RecipeError, match="cap"):
         recipe.run_folds(train, report, prior_seconds=8 * 3600, clock=clock)
@@ -536,22 +861,45 @@ def test_the_cap_counts_earlier_runs_and_timeouts():
         raise subprocess.TimeoutExpired("train", args[-1])
 
     with pytest.raises(recipe.RecipeError, match="cap"):
-        recipe.run_folds(timeout, report, clock=clock)
+        recipe.run_folds(timeout, report, on_update=lambda: updates.append(1), clock=clock)
     assert report["gpu_seconds"] == 100 and report["attempts"][0]["outcome"] == "cap"
+    assert updates == [1]
 
 
-def test_kaggle_run_wires_the_child_and_its_manifests_load_in_the_runner(
-    tmp_path, monkeypatch
-):
-    out = staged(tmp_path)
-    work, children = tmp_path / "working", []
-    work.mkdir()
+def read_report(work: Path) -> dict:
+    data = (work / "report.json").read_bytes()
+    recorded = (work / "report.json.sha256").read_text()
+    assert recorded == f"{hashlib.sha256(data).hexdigest()}  report.json\n"
+    return json.loads(data)
+
+
+def test_report_is_replaced_with_its_hash(tmp_path):
+    for attempts in (0, 1):
+        recipe.write_report(tmp_path, {"attempts": attempts})
+        assert read_report(tmp_path) == {"attempts": attempts}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["report.json", "report.json.sha256"]
+
+
+@pytest.fixture
+def kaggle(tmp_path, monkeypatch):
+    """A fake Kaggle machine: nvidia-smi, pip, the Hub, Laya's tokenizer fix and the child."""
+    machine = types.SimpleNamespace(
+        work=tmp_path / "working",
+        children=[],
+        codes=[],
+        seen=[],  # report.json as a killed child would leave it
+        weights="weights",
+    )
+    machine.work.mkdir()
 
     def train_fold(base, fit, out_dir, max_len, micro, accum):
-        children.append((fit.name, max_len, micro, accum))
-        write_checkpoint(out_dir)
-        (out_dir / "train_report.json").write_text("{}")
-        return 0
+        machine.children.append((fit.name, max_len, micro, accum))
+        machine.seen.append(read_report(machine.work))
+        code = machine.codes.pop(0) if machine.codes else 0
+        if code == 0:
+            write_checkpoint(out_dir)
+            (out_dir / "train_report.json").write_text("{}")
+        return code
 
     def run(command, **kwargs):
         if command[0] == "nvidia-smi":
@@ -565,22 +913,156 @@ def test_kaggle_run_wires_the_child_and_its_manifests_load_in_the_runner(
     def snapshot_download(repo, revision, local_dir, allow_patterns):
         assert (repo, revision) == (runner.MODEL_REPO, runner.MODEL_REVISION)
         write_checkpoint(local_dir)
+        (local_dir / "model.safetensors").write_text(machine.weights)
+        (local_dir / "tokenizer" / "tokenizer_config.json").write_text("as downloaded")
+
+    def fix_tokenizer(path):
+        Path(path, "tokenizer", "tokenizer_config.json").write_text("fixed")
 
     monkeypatch.setattr(recipe, "train_fold", train_fold)
     monkeypatch.setattr(recipe.subprocess, "run", run)
     hub = types.SimpleNamespace(snapshot_download=snapshot_download)
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
-    recipe.kaggle_run(out / "dataset", work, tmp_path / "tmp")
+    agent = types.SimpleNamespace(_fix_tokenizer_config=fix_tokenizer)
+    monkeypatch.setitem(sys.modules, "laya", types.SimpleNamespace(agent=agent))
+    monkeypatch.setitem(sys.modules, "laya.agent", agent)
 
-    assert children == [(f"fold_{f}_fit.jsonl", 640, 4, 16) for f in (1, 2, 3)]
-    report = json.loads((work / "report.json").read_text())
+    def go(**options):
+        out = staged(tmp_path, **options)
+        recipe.kaggle_run(out / "dataset", machine.work, tmp_path / "tmp")
+
+    machine.run = go
+    return machine
+
+
+def test_kaggle_run_wires_the_child_and_its_manifests_load_in_the_runner(
+    tmp_path, monkeypatch, kaggle
+):
+    kaggle.run()
+
+    assert kaggle.children == [(f"fold_{f}_fit.jsonl", 640, 4, 16) for f in (1, 2, 3)]
+    assert [len(r["attempts"]) for r in kaggle.seen] == [0, 1, 2]
+    report = read_report(kaggle.work)
     assert report["status"] == "ok" and report["gpu_seconds"] > 0
-    assert (work / "report.json.sha256").read_text().startswith(
-        hashlib.sha256((work / "report.json").read_bytes()).hexdigest()
-    )
+    assert report["base_sha256"] == report["inputs"]["base_files"]
+    assert report["oom_retry_used"] is False
     monkeypatch.setattr(runner, "_laya_fix_tokenizer", lambda path: None)
     manifest = runner.write_manifest(
-        work / "fold_2", tmp_path / "local.json", work / "fold_2.manifest.json"
+        kaggle.work / "fold_2", tmp_path / "local.json", kaggle.work / "fold_2.manifest.json"
     )
     assert manifest["fold"] == 2
     assert manifest["fit_sha256"] == runner.load_role(tmp_path / "jsonl", 2, "fit").jsonl_sha256
+
+
+def test_kaggle_run_refuses_another_base_before_training(kaggle):
+    kaggle.weights = "other weights"
+    with pytest.raises(recipe.RecipeError, match="differs from the local base"):
+        kaggle.run()
+    report = read_report(kaggle.work)
+    assert not kaggle.children and report["status"] == "failed"
+    assert report["gpu_seconds"] > 0 and report["oom_retry_used"] is False
+
+
+def test_kaggle_report_keeps_the_used_retry_for_a_restage(kaggle):
+    kaggle.codes = [recipe.OOM_EXIT, 1]
+    with pytest.raises(recipe.RecipeError, match="exit code 1"):
+        kaggle.run()
+    assert kaggle.seen[1]["oom_retry_used"] is True  # on disk even if the retry is killed
+    report = read_report(kaggle.work)
+    assert [a["outcome"] for a in report["attempts"]] == ["oom", "failed"]
+    assert report["oom_retry_used"] is True and report["status"] == "failed"
+
+
+def test_kaggle_run_after_a_used_retry_has_none_left(kaggle):
+    kaggle.codes = [recipe.OOM_EXIT]
+    with pytest.raises(recipe.RecipeError, match="exit code 75"):
+        kaggle.run(oom_retry_used=True)
+    assert kaggle.children == [("fold_1_fit.jsonl", 640, 2, 32)]
+
+
+# --- the training child -------------------------------------------------------------------
+
+
+@pytest.fixture
+def child(tmp_path, monkeypatch):
+    """``train_fold`` over fake torch, Laya and transformers modules."""
+    write_role(tmp_path, 1, "fit", ["w " * 10, "w " * 20])
+    fake = types.SimpleNamespace(
+        base=write_checkpoint(tmp_path / "base"),
+        fit=tmp_path / "fold_1_fit.jsonl",
+        out=tmp_path / "fold_1",
+        summary={"train_items": 2, "calibration_items": 0, "eval_items": 0, "skipped": {}},
+        oom=False,
+        calls=[],
+    )
+
+    class OutOfMemory(RuntimeError):
+        pass
+
+    def finetune(fit, base, out, config, device):
+        fake.calls.append((fit, config, device))
+        (Path(out) / "checkpoint_latest").mkdir(parents=True)
+        if fake.oom:
+            raise OutOfMemory
+        return fake.summary
+
+    modules = {
+        "torch": {"cuda": types.SimpleNamespace(OutOfMemoryError=OutOfMemory)},
+        "transformers": {
+            "AutoTokenizer": types.SimpleNamespace(
+                from_pretrained=lambda path: types.SimpleNamespace(mask_token="[MASK]")
+            )
+        },
+        "laya": {},
+        "laya.agent": {
+            "Agent": types.SimpleNamespace(_to_internal=lambda question: question),
+            "_fix_tokenizer_config": lambda path: None,
+        },
+        "laya.common": {
+            "encode_text": lambda tok, text, add_special_tokens: {"input_ids": text.split()},
+            "serialize_state": lambda state: state,
+            "state_room": lambda tok, question, max_len, head_max_len: max_len - HEAD,
+        },
+        "laya.train": {
+            "TrainConfig": dict,
+            "finetune": finetune,
+            "read_jsonl": lambda path: [
+                json.loads(line) for line in Path(path).read_text().splitlines()
+            ],
+        },
+    }
+    for name, members in modules.items():
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**members))
+    fake.run = lambda max_len=640: recipe.train_fold(fake.base, fake.fit, fake.out, max_len, 4, 16)
+    return fake
+
+
+def test_train_fold_trains_on_the_fit_file_and_drops_the_duplicate_checkpoint(child):
+    assert child.run() == 0
+    config = {"calib_frac": 0, "seed": 0, "epochs": 4, "micro_batch": 4}
+    config |= {"grad_accum": 16, "max_len": 640}
+    assert child.calls == [(str(child.fit), config, "cuda")]
+    assert child.out.is_dir() and not (child.out / "checkpoint_latest").exists()
+    with pytest.raises(recipe.RecipeError, match="never resumed"):
+        child.run()
+
+
+def test_train_fold_refuses_truncation_before_finetuning(child):
+    with pytest.raises(recipe.RecipeError, match="fold_1_fit.jsonl:2: would be truncated"):
+        child.run(max_len=HEAD + 15)
+    assert not child.calls and not child.out.exists()
+
+
+def test_train_fold_reports_cuda_oom_with_its_own_exit_code(child):
+    child.oom = True
+    assert child.run() == recipe.OOM_EXIT == 75
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [{"train_items": 1}, {"calibration_items": 1}, {"eval_items": 1}, {"skipped": {"x": 1}}],
+)
+def test_train_fold_needs_exactly_the_fit_rows(child, edit):
+    child.summary.update(edit)
+    with pytest.raises(recipe.RecipeError, match="exactly the fit rows"):
+        child.run()
