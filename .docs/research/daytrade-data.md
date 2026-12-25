@@ -60,3 +60,43 @@ While the 24 h measurement runs, parallel workers added three reviewed pieces in
   tests 120 passed, 1 ignored, clippy clean.
 
 No new model, no feature/strategy result, no sealed period access, and no real-money change.
+
+## 24 h measurement result (2026-12-25)
+
+The one-shot run finished cleanly: `cryptobot-futures-record.service` is inactive with
+`Result=success`, exit status 0, at 2026-12-25T14:15:10Z (duration 86,400 s timed out=True).
+The service was not restarted and `/mnt/dados/cryptobot/futures` was read only. The recorder
+wrote 785 `.jsonl.zst` hourly files plus `status.json` (648 MiB on disk, 642.9 MiB compressed
+payload): 15,116,286 records, 4.9 GiB uncompressed, first receive 2026-12-24T14:15:06.447Z,
+last 2026-12-25T14:15:05.466Z (24.00 h). Integrity: 0 bad lines, 0 incomplete trailing lines,
+0 corrupt frames, 0 unterminated tail frames, `bad_json=0`. Receive latency: mean 142.6 ms,
+p50 139, p95 150, p99 208, min 126, max 1,631 ms.
+
+| Stream | Records | Compressed | Uncompressed | Latency mean/p95 ms |
+|---|---:|---:|---:|---:|
+| depth | 6,206,569 | 421.7 MiB | 3.4 GiB | 139.1/144 |
+| agg_trades | 8,212,768 | 194.2 MiB | 1.4 GiB | 140.0/145 |
+| mark_price | 691,176 | 26.7 MiB | 123.4 MiB | 204.2/215 |
+| liquidations | 5,773 | 341.9 KiB | 1.2 MiB | 139.1/144 |
+
+Layout is `YYYY-MM-DD/<SYMBOL>/<stream>-<HH>.jsonl.zst` for 8 symbols × 25 hourly slots.
+Depth, agg_trades and mark_price each have 25/25 hours per symbol; liquidations have 185 files
+(17-25 per symbol), the only empty hours, as expected for sparse liquidations. The recorder
+ignored 21,176 out-of-universe liquidation messages. Connection log: one public_depth reconnect
+on 2026-12-24 19:23:00-02Z (~1.9 s) and one market reconnect on 19:29:00-02Z (~2.0 s), each
+with one `ConnectionClosedError`; no dense hour file is missing and no corruption was found.
+The final status shows both sockets disconnected because the run stopped.
+
+Linear projection from the 24.00 h window: 674,161,611 compressed bytes/day (642.9 MiB/day;
+5,266,014,266 bytes/day uncompressed). `/mnt/dados` has 302 GiB free (323.9 GB); after the 50 GB
+minimum-free guard, ~273.9 GB headroom is ~406 days at that rate (480 days to empty; 365 days
+would use ~246 GB compressed). Recommendation: keep the complete 24 h sample intact; before
+any continuous recording, set rolling retention and a size cap, e.g. 180 days (~121 GB
+compressed) with a 150 GB cap plus the existing 50 GB guard. No retention setting, service unit
+or recorder code was changed by this review.
+
+Reader/feature notes remain: `research/futures_reader.py`/`futures_features.py` are read-only
+tools with 10 feature tests; depth payloads are full top-10 replacement snapshots despite the
+`depthUpdate` name, and `aggTrade.m=False` is a taker buy. The earlier ~7.1 h partial projection
+(~805 MB/day) is superseded by this full-day result. No model, feature/strategy verdict, sealed
+data, order or real-money change was made.

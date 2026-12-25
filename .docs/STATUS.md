@@ -1,7 +1,7 @@
 ---
 state: em andamento
-next_step: "Revisar a medição de 24 h do gravador de futuros (termina 2026-12-25 14:15 UTC) e retenção; H4 v2 congelado, corrigido e revisado, com primeiro gate agendado para 2027-01-12 02:00 UTC e retry condicional de contagem em 2027-01-19 02:00 UTC; seguir Tendência do Bitcoin em paper ('in test', instalado e rodando); backlog pendente do app: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
-blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado baixado e verificado, mas forward real/GPU/Kaggle ainda não testados; medição de futuros aguardando encerramento; dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
+next_step: "Revisar e aprovar a retenção de futuros após a medição 24 h concluída (642,9 MiB/dia comprimido, 648 MiB em 785 arquivos, 0 erros; recomendação: manter a amostra e, em gravação contínua futura, retenção rotativa de 180 dias/~121 GB + guard de 50 GB); H4 v2 congelado, corrigido e revisado, com primeiro gate agendado para 2027-01-12 02:00 UTC e retry condicional de contagem em 2027-01-19 02:00 UTC; seguir Tendência do Bitcoin em paper ('in test', instalado e rodando); backlog pendente do app: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
+blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado baixado e verificado, mas forward real/GPU/Kaggle ainda não testados; retenção de futuros contínua a decidir após a medição 24 h (recorder parado); dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
 updated: 2026-12-25
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
@@ -50,27 +50,38 @@ hold test (look 11) also failed:
 protocol the day-trade line retires and day trade stays off; no more tuning on 2022-2023 and no
 order-book recorder is started from this branch. The period 2024-01 to 2025-05 remains sealed.
 
-**New intraday line (2026-12-24):** the user confirmed the intraday work stays in this project.
-A new forward public-data recorder (`research/futures_recorder.py`, protocol
-`.docs/research/daytrade-data.md`, config `config/futures-recorder.toml`, user unit
-`cryptobot-futures-record.service`) is recording 8 liquid USD-M coin perpetuals (`BTCUSDT`,
+**New intraday line (2026-12-24; measured 2026-12-25):** the user confirmed the intraday work
+stays in this project. The one-shot forward public-data recorder (`research/futures_recorder.py`,
+protocol `.docs/research/daytrade-data.md`, config `config/futures-recorder.toml`, user unit
+`cryptobot-futures-record.service`) recorded 8 liquid USD-M coin perpetuals (`BTCUSDT`,
 `ETHUSDT`, `ZECUSDT`, `SOLUSDT`, `XRPUSDT`, `DOGEUSDT`, `NEARUSDT`, `BNBUSDT`) to
 `/mnt/dados/cryptobot/futures`: top-10 book snapshots every 100 ms, aggregated trades, mark
 price/funding every 1 s and liquidations filtered to the universe, compressed with zstd into
-hourly files with local receive-ms prefix. It is a single 24 h size/gap measurement
-(`--duration-sec 86400`) with a 50 GB free-space guard; status is in
-`/mnt/dados/cryptobot/futures/status.json`. No new model, no retention set and no sealed data;
-REST open-interest/long-short polling waits for this measurement review. On 2026-12-24 the
-read-only reader/integrity tool `research/futures_reader.py` and causal order-flow features
-`research/futures_features.py` (28 columns, 10 tests) landed. A partial ~7.1 h read found
-238,741,213 compressed bytes / 1.78 GB uncompressed / 5.6 M records, a linear projection of
-~805 MB/day compressed (~6.0 GB/day uncompressed), mean receive latency ~142 ms (p95 ~146 ms),
-0 bad lines/frames and 32 live open tail frames. Depth payloads are full top-10 replacement
-snapshots despite the `depthUpdate` name; `aggTrade.m=False` is a taker buy. Venue check:
-`.docs/research/venue-eligibility.md` records that Binance Brazil/Bybit/OKX restrict derivatives
-for Brazilian residents, Hyperliquid is not restricted in its terms but is unlicensed and
-non-custodial, and B3 BIT futures are a regulated domestic fallback; written venue confirmation
-and Brazilian legal/tax counsel are required before any real money.
+hourly files with local receive-ms prefix. The 24 h measurement (`--duration-sec 86400`, 50 GB
+free-space guard) ended at **2026-12-25T14:15:10Z** with `Result=success`/exit 0; the service is
+inactive and was not restarted. It wrote **785 `.jsonl.zst` files + `status.json`** (648 MiB on
+disk): **642.9 MiB compressed / 4.9 GiB uncompressed / 15,116,286 records** over 24.00 h
+(14:15:06.447Z to 14:15:05.466Z), with **0 bad lines, incomplete/corrupt or unterminated
+frames**. Receive latency: mean 142.6 ms, p50 139, p95 150, p99 208, max 1,631 ms. Per stream:
+depth 6,206,569 rows / 421.7 MiB; agg_trades 8,212,768 / 194.2 MiB; mark_price 691,176 /
+26.7 MiB; liquidations 5,773 / 341.9 KiB; 21,176 out-of-universe liquidations ignored,
+`bad_json=0`. All dense streams have 25/25 hourly files per symbol; only sparse liquidation
+hours are empty (185 files). Two brief reconnects on 2026-12-24 (public_depth 19:23:00–02Z,
+market 19:29:00–02Z; one error each) caused no reported corruption or missing dense hour.
+Linear projection: **674.2 MB/day compressed** (5.27 GB/day uncompressed). `/mnt/dados` has
+323.9 GB free; with the 50 GB guard, ~273.9 GB headroom is ~406 days at this rate (480 days to
+empty). Recommendation: keep the whole 24 h sample; if a continuous recorder is approved later,
+use rolling 180-day retention (~121 GB compressed, hard cap 150 GB) plus the 50 GB guard; 365
+days (~246 GB) is too tight on the current 302 GiB free. No retention config or recorder change
+was made today, and no new model or sealed data was touched. The read-only
+`research/futures_reader.py` and causal features `research/futures_features.py` (28 columns, 10
+tests) are in place; the earlier ~7.1 h partial projection (~805 MB/day) was superseded by this
+full-day result. Depth payloads are full top-10 replacement snapshots despite the `depthUpdate`
+name; `aggTrade.m=False` is a taker buy. Venue check: `.docs/research/venue-eligibility.md`
+records that Binance Brazil/Bybit/OKX restrict derivatives for Brazilian residents,
+Hyperliquid is not restricted in its terms but is unlicensed and non-custodial, and B3 BIT
+futures are a regulated domestic fallback; written venue confirmation and Brazilian legal/tax
+counsel are required before any real money.
 
 **Laya (2026-12-25):** H4 v1 gate stayed `insufficient data`: the fresh read-only dataset
 `d127a3521f282fd021518e922a1da17c9b23c1eb2d71879d872303ad3ba5ccc7` (2026-12-19T00:00Z to
