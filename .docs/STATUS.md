@@ -1,7 +1,7 @@
 ---
 state: em andamento
-next_step: "Wait for the 24 h futures recorder measurement in /mnt/dados/cryptobot/futures (~2026-12-25 11:15 -03), review size/gaps, then fix retention; follow Tendência do Bitcoin in paper ('in test', installed and running); pending app backlog: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
-blocker: "Laya not promoted: gate 6/5,000 trainable items with text; no Laya ONNX checkpoint or parity fixture exists yet; snapshot coverage 3/2,186 validation rows"
+next_step: "Wait for the 24 h futures recorder measurement in /mnt/dados/cryptobot/futures (~2026-12-25 11:15 -03), review size/gaps, then fix retention; decide Laya gate scope/readiness gaps G1-G5 before rerun (4,873/5,000 text items on 2026-12-25, 127 short); follow Tendência do Bitcoin in paper ('in test', installed and running); pending app backlog: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
+blocker: "Laya not promoted: gate 4,873/5,000 trainable items with text on 2026-12-25 (127 short; training-fold text 4/899/2,243); no Laya predictor/compare command and readiness gaps G1-G5 open (512-token truncation, per-fold gate, missing-text rows kept, feature-vs-veto rule, /v1/systemone route); full fine-tune does not fit 6 GB GPU"
 updated: 2026-12-24
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
@@ -71,6 +71,20 @@ snapshots despite the `depthUpdate` name; `aggTrade.m=False` is a taker buy. Ven
 for Brazilian residents, Hyperliquid is not restricted in its terms but is unlicensed and
 non-custodial, and B3 BIT futures are a regulated domestic fallback; written venue confirmation
 and Brazilian legal/tax counsel are required before any real money.
+
+**Laya (2026-12-25):** a fresh dataset built read-only from the live store
+(`d127a3521f282fd021518e922a1da17c9b23c1eb2d71879d872303ad3ba5ccc7`, 2026-12-19T00:00Z to
+2026-12-25T02:00Z; 230,093 rows, 8,317 trainable) reached **4,873 of 5,000** trainable items with
+sanitized text (127 short; win 1,006, loss 267, unsellable 3,600), so the gate remains
+`insufficient data` and no zero-shot, dry-run or fine-tune was started. Timely snapshots now cover
+about 99% of new trainable items (1,500-1,900 text items/day), so the total should pass within
+hours; training-fold text is still sparse (fold 1/2/3 train 4/899/2,243). The readiness audit
+`.docs/research/laya-readiness.md` found the gate, JSONL builder and `laya-train --dry-run` work
+but there is no predictor/compare command and five gaps need decisions before a rerun: 512-token
+truncation with 42 features (G1), total-vs-training-fold gate (G2), JSONL keeps rows without text
+(G3), rule tests a feature while the bot uses a veto (G4), and port 8000 has no `/v1/systemone`
+route (G5). Full fine-tune does not fit the 6 GB GPU (Kaggle upload needs approval); zero-shot
+does. The gate worker's `/tmp/opencode/laya-eval` dataset (147 MB, tmpfs) is ephemeral.
 
 ## Latest verdicts (2026-12-21)
 
