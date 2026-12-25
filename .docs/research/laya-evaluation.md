@@ -261,6 +261,47 @@ validation exist; if shared data are invalid, synthetic smoke only. Cap: 30M inp
 ($3 equivalent) and 3 hours; report incomplete if capped or insufficient; never relax the
 gate or cherry-pick. If access cannot be verified, stop at numeric.
 
+### Pre-look implementation clarifications (2026-12-25, after read-only review)
+
+Recorded before any new look, scoring, training, upload or threshold search. No threshold,
+split, schedule, model, metric or promotion rule above is changed; these points only settle
+implementation readings found by the read-only audit.
+
+- **Pair/time purges:** partitions are the trainable labels (`win`/`loss`/`unsellable`) from
+  each original fold. `no_fill` and `unknown` rows are reported as exclusions before partition
+  construction; they are never scored and do not enter fit/calibration/valid counts or
+  pair/time purges. Every scored partition remains pair-disjoint and embargoed at both
+  boundaries.
+- **Laya diagnostic actions:** `zero_shot_floor` and `laya_alone` approval metrics are their
+  own `p(win) >= 0.5` masks on eligible text rows, independent of numeric buys. They are
+  diagnostic only, never runtime approvals and never the veto. `numeric_alone` and
+  `numeric_with_laya_veto` remain unchanged; only the veto can promote, and only as a paper
+  replay candidate.
+- **Missing-text sensitivity:** "full-stream" covers all trainable validation rows, including
+  missing-text rows, using the same numeric fit/calibration on eligible fit/calibration rows.
+  `no_fill`/`unknown` stay excluded because they are not scored outcome labels. Missing-text
+  numeric buys bypass Laya; Rust's current call to Laya when both fields are missing is
+  reported as sensitivity, not as a promoted policy.
+- **Run and score provenance:** dataset build requires `summary.json` and writes a run
+  manifest with repository commit, clean/dirty flag, the seven frozen config hashes, the five
+  dataset file hashes and the `from_ms`/`to_ms` range. Compare copies and verifies that
+  manifest (a dirty build or any hash/range mismatch rejects). Score metadata are mandatory for
+  both `zero_shot` and `tuned`, all folds and scored roles; identities, score/sidecar/checkpoint
+  hashes, `max_len`, device, dtype and zero CPU fallbacks must be valid and consistent, and
+  tuned metadata must carry `fit_sha256` matching the verified fit corpus. Missing metadata,
+  missing/extra/duplicate rows or invalid probabilities are harness errors.
+- **Failure classes and fallback:** malformed inputs, missing hashes/metadata or invalid
+  probabilities are shared-harness errors, never Gemini triggers, and must be fixed first.
+  Valid-format collapsed scores (constant scores or a non-positive/non-finite Platt slope),
+  resource-cap/technical failure after the one corrected retry, final gate failure after the
+  allowed schedule, or a failed veto verdict are the only fallback triggers.
+- **Order and artifact safety:** gate and numeric baseline must pass before Laya length
+  planning, dry-run, scoring or upload; numeric reports use the explicit decision
+  `numeric passed, scores pending`. Numeric and compare reports are written atomically and
+  never overwrite an existing artifact. Kaggle privacy is verified on harmless placeholders
+  before uploading real fit JSONL or pushing the training kernel; only one T4 is exposed to the
+  process even if the Kaggle T4 x2 machine advertises two.
+
 ### Safety and no-go
 
 No training, upload, new look or threshold search on 2026-12-25. Never touch collectors,
