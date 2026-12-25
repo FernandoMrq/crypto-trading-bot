@@ -208,3 +208,43 @@ cover the veto that the bot actually uses.
 | `laya-serve --help` in both environments | Fails, `uvicorn` missing |
 | GET on port 8000: `/health`, `/v1/systemone`, `/predict` | 200, 404, 405 |
 | Cargo tests, model scoring, training, real dataset | Not run |
+
+## H4 v2 resolutions (prospective, 2026-12-25)
+
+The owner accepted the audit and delegated the protocol decisions. The full frozen H4 v2
+contract is recorded in `.docs/research/laya-evaluation.md`; H4 v1 and the readiness audit
+above are preserved. Resolutions for the five gaps:
+
+- **G1 token budget/state**: keep all 42 features, Rust state and QUESTION; count real
+  encoded lengths with `common.state_room`; use `max_len=640` globally, raise to 768 only on
+  pre-scoring overflow, stop on unsupported/any truncation; verify longest state forward;
+  score floor and tuned through `Agent.predict_batch(max_len=...)`; skip `laya-evals`.
+- **G2 gate scope/split**: original 3 walk-forward folds; per-fold train split into earlier
+  80% fit and latest 20% calibration (time ties kept together); 31-minute embargo and pair
+  purge on earlier side at fit|calibration and train|validation boundaries; each fold after
+  purges needs all 3 classes and >=5,000 fit, >=500 calibration, >=1,000 validation rows;
+  total counts descriptive only; no repeated role counting.
+- **G3 text rows/IDs**: eligible = sanitized `token_name` or `token_symbol` present;
+  `<missing>` only placeholder for missing field; no retrospective text; sidecar identity
+  `(dataset_id, fold, role, row_id, state_sha256)`; all variants same IDs; full-stream numeric
+  missing-text-bypass sensitivity reported and Rust's calling Laya with both fields missing
+  flagged. Schedule: range starts 2026-12-22T00:00Z; first end 2027-01-12T00:00Z at 02:00Z;
+  only retry 2027-01-19T00:00Z if counts fail; durable private `/home/fernando/laya-eval/`.
+- **G4 variants/promotion**: `numeric_alone`, `zero_shot_floor`, `laya_alone`,
+  `numeric_with_laya_veto`; veto removes numeric buys iff calibrated p(win)<0.5 and
+  NoOpinion passes; numeric forecast unchanged/separate action mask; 100% valid forecasts on
+  eligible text IDs and identity/hash/probability checks; per fold retain >=50% numeric buys
+  and >=30 distinct bought pairs, no worse unsellable count/share; strictly improve net/buy
+  AND total in same >=2/3 folds; pooled net positive and positive paired 95% bootstrap CI
+  lower bound for pooled total delta (2,000 resamples by pair, seed 0); paper replay
+  candidate only; `numeric_plus_laya_feature` deferred to a future OOF study.
+- **G5 server/runtime**: never repair port 8000; offline harness and local runner only;
+  `laya-serve`/bot changes deferred until a promoted checkpoint requires later
+  `POST /v1/systemone` revision, preprocessing, calibration and decision-parity proof. Do not
+  claim any runtime parity from this offline work.
+
+Gemini Decision 2 is now an allowed exploratory offline fallback only under the triggers,
+terms, request format, safeguards and caps (30M input tokens/$3 equivalent, 3 hours) recorded
+in `laya-evaluation.md`; verify access/quota/privacy terms before any call, no new spend, no
+runtime integration, no real money. No training, upload, new look or threshold search on
+2026-12-25.

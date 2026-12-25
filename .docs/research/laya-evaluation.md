@@ -134,3 +134,136 @@ Rerun when a dataset built from collected data with snapshots has at least 5,000
 trainable items with sanitized text in its training folds. Build the `laya-train`
 JSONL, measure the zero-shot floor, run `laya-train --dry-run`, fine-tune, then
 compare all four variants on the same temporal folds with the promotion rule above.
+
+## H4 v2 prospective protocol (frozen 2026-12-25 before any new look)
+
+Status: **prospective amendment**, written from observed snapshot availability and code audit
+only. On 2026-12-25 no new count, label, model score, training, upload or threshold search was
+done. This supersedes the H4 v1 gate/evaluation sequence for all future looks. H4 v1 and its
+two failures are preserved above: 6/5,000 text items on 2026-12-21 and 4,873/5,000 on
+2026-12-25. No v1 result is reinterpreted or rerun.
+
+### Frozen inputs
+
+Base repository commit at freeze: `f3f2600fc5551e0464a282e12a7e2f63982da705`.
+
+| File | SHA-256 |
+|---|---|
+| `config/features.toml` | `2fd6b168681a8bc7bd3a98458f9ede7c9822574394d34b07d30595cddaf9dce0` |
+| `config/labels.toml` | `49b08aa8517f909658925cc5641d2c1930b7e8d83f9929cf0e2fc3179a7a3d89` |
+| `config/strategies.toml` | `8d3f8be1c208f7c598f2c4dd1a2cea7cdba658fcc840b67781a7c949287f8524` |
+| `config/sim.toml` | `faf35ab8ff014962b48fee5a5a4252e5c070ac35d52a438239773bc352f5183f` |
+| `config/holdout.toml` | `cf83403dd7872f1c9ca829c32408ae6d16e3335e2fe83f4f22eedabeb1c45d74` |
+| `config/risk.toml` | `9d3d9be9697a7be71c63e64873bd12abf7ff00f96992c7f6da663eee3a9c77e7` |
+| `config/alerts.toml` | `0e14aa6fd35c6b441e2f68a2ffdfa378fbbf7daf27dfe3971f9c27bb6dddc952` |
+
+These config files and the effective feature/label/split definitions are frozen. Code,
+dataset, model, score and artifact hashes/versions are recorded in the run manifest before
+scoring; there is no post-result protocol edit.
+
+### Schedule, range and artifacts
+
+- Build range starts `2026-12-22T00:00:00Z` (after the snapshot delay fix). First exclusive end
+  is `2027-01-12T00:00:00Z`; execute at 02:00Z once ingestion covers that cutoff.
+- If counts fail, the only allowed retry is exclusive end `2027-01-19T00:00:00Z` at 02:00Z
+  with the same start, then stop. Never move cutoffs for late execution or retry on
+  performance. No look or training happens on 2026-12-25.
+- Use the documented `cryptobot dataset build` on an authorized consistent snapshot; keep
+  durable private output outside the repo and tmpfs under `/home/fernando/laya-eval/`
+  (`datasets/`, `jsonl/`, `scores/`, `checkpoints/`, `reports/`). Hash the input manifest,
+  dataset files, config and model artifacts before scoring.
+
+### Data, split and gate (G2/G3)
+
+- Use the original 3 walk-forward folds from the dataset. Keep labels `win`, `loss`,
+  `unsellable`; a row is text-eligible when its sanitized `token_name` or `token_symbol` is
+  present. `<missing>` is a placeholder only for a missing field; no retrospective text.
+  Count exclusions and classes explicitly.
+- For each fold, sort train rows by decision time then `row_id`; reserve the latest 20% for
+  calibration with time ties kept together, and the earlier 80% for fit. Purge the earlier
+  side for a 31-minute embargo and for any pair appearing in the later partition at both
+  boundaries (fit|calibration and train|validation).
+- Gate requires, in **each fold after purges**, all 3 classes present in each partition and
+  at least 5,000 fit rows, 500 calibration rows and 1,000 validation rows. Total counts are
+  descriptive only; never count repeated roles. All variants use the same eligible row IDs.
+  Sidecar identity is `(dataset_id, fold, role, row_id, state_sha256)`; mismatched or
+  duplicate IDs reject scoring.
+- Also report full-stream numeric decisions with a missing-text bypass as a sensitivity
+  check, flagging that the Rust model currently calls Laya even when both text fields are
+  missing.
+
+### Numeric baseline, Laya model and resources (G1/G5)
+
+- Numeric first: `strategy_eval.DEFAULT_HP` and seed, `train_gbt.fit` with fit-only means and
+  ranges, mirroring `crates/model/src/signal.rs` required/finite/range checks, `p >= 0.5` and
+  `EV > 0`. If fewer than 30 distinct numeric buy pairs occur in any fold, skip Laya tuning
+  as insufficient and trigger the exploratory fallback below.
+- Pin Laya 0.6.0 from `convaiinnovations/laya` commit
+  `55cf4c4ebb4ebe31b2550e8bdf3bd21b99753851` in a private copy. Keep all 42 features, the
+  Rust state and the exact `QUESTION`.
+- Count real encoded lengths including the normalized question and specials with
+  `common.state_room`. Use `max_len = 640` globally; raise to 768 only on overflow before
+  scoring, and stop if unsupported or any truncation occurs. Verify the longest state
+  forward. Score zero-shot floor and tuned models identically with
+  `Agent.predict_batch(max_len=...)`; skip `laya-evals` and server changes.
+- Raw floor has no calibration. Dry-run (`laya.train.dry_run`) reports counts/updates only.
+  Fine-tune on fit only with
+  `TrainConfig(calib_frac=0, seed=0, epochs=4, micro_batch=4, grad_accum=16, max_len=L)`;
+  do not pass `--eval` on the outer validation. Fit separate Platt calibration on the
+  calibration tail for tuned Laya `p(win)` and numeric `p(win)`; save coefficients.
+  No validation selection or calibration.
+- Private Kaggle recipe: verify the dataset and notebook are private before upload; no
+  secrets. One T4; time fold 1 first, then the remaining folds sequentially from a fresh
+  base; allow one OOM retry at 2x32; cap total at 9 GPU-hours including retries; no paid
+  compute and no `--freeze-encoder`. Score locally after download and hash verification.
+- Never repair port 8000. Before any paper replay, require later `POST /v1/systemone` revision,
+  preprocessing, calibration and decision parity. Until then the Rust runtime is unchanged.
+
+### Variants, metrics and promotion rule (G4)
+
+Variants: `numeric_alone`, `zero_shot_floor`, `laya_alone`, `numeric_with_laya_veto`.
+The veto removes numeric buys iff calibrated `p(win) < 0.5`; `NoOpinion` passes through.
+The numeric forecast stays unchanged and the action mask is reported separately. Promotion
+concerns the veto policy only; the veto cannot improve Brier by construction.
+
+Report per fold and pooled: paired Brier, log loss, ECE, base rate, per-class and
+confident-wrong errors, coverage, approval counts, unsellable count/share, net per buy and
+total net BNB. Require 100% valid offline forecasts on eligible text IDs, report policy
+abstentions separately, and reject score files with missing/duplicate IDs, mismatched hashes
+or invalid probabilities.
+
+The veto is a **paper replay candidate only** if, in each fold, it retains at least 50% of
+numeric buys and at least 30 distinct bought pairs with no worse unsellable count or share;
+it strictly improves BOTH net/buy and total net in the same at least 2 of 3 folds; pooled net
+is positive; and the lower bound of a paired 95% bootstrap CI (2,000 resamples by pair, seed
+0) for pooled total delta is positive. Otherwise `not promoted`/`insufficient data` as
+applicable. `numeric_plus_laya_feature` is deferred entirely to a future study requiring
+purged forward inner OOF scores, matched numeric rows and untouched outer tests under the
+original Brier+net criterion; no feature verdict transfers.
+
+### Gemini Decision 2 exploratory fallback
+
+Trigger only after: final data failure, invalid/collapsed calibrated scores (constant or
+nonpositive Platt slope), unrecoverable technical failure after one corrected retry within
+cap, resource cap, coverage collapse, or failed veto verdict. Fix an invalid shared harness
+first. Official references checked 2026-12-25:
+`https://aistudio.google.com/docs/decisions-api` and
+`https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-decision-2/`
+(about $0.10/M input, free output). No standard key is assumed present. Verify an authorized
+account, quota and privacy-compatible data terms, then make one synthetic
+`client.decisions.create` choice call. No new spend; only approved credits or free quota.
+Use the same rendered state, exact outcome `QUESTION`, no labels, net BNB, IDs beyond public
+pair, tools or extra context. Save model/version, vectors, hashes, token usage and p50/p95
+latency. Evaluate raw floor plus train-tail Platt veto on identical rows against numeric
+under the same rules; exploratory only. If the Laya fit gate alone fails, still benchmark
+Gemini on the final frozen folds when all classes and viable numeric fit, calibration and
+validation exist; if shared data are invalid, synthetic smoke only. Cap: 30M input tokens
+($3 equivalent) and 3 hours; report incomplete if capped or insufficient; never relax the
+gate or cherry-pick. If access cannot be verified, stop at numeric.
+
+### Safety and no-go
+
+No training, upload, new look or threshold search on 2026-12-25. Never touch collectors,
+recorders, live services, `/mnt/dados`, sealed day-trade 2024-2025, retired 2022-2023 data
+or real funds. Laya/Gemini remain offline evaluation candidates; they never approve trades
+or widen risk in the Rust bot.

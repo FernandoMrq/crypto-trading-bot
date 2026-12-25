@@ -126,3 +126,29 @@ tradable verdict. Holdout is unlocked at most once and only after this protocol 
 - Live trading, keys, signing, changing risk limits, new chains/DEXes, or new runtime Python
   dependencies.
 - Jev/Gemini Decision 2 runtime integration or mandatory benchmarks.
+
+## H4 v2 amendment (prospective, frozen 2026-12-25)
+
+Before any new look/training, H4 v1 is preserved above and H4 v2 is recorded in full in
+`.docs/research/laya-evaluation.md` ("H4 v2 prospective protocol"). Key binding changes:
+start `2026-12-22T00:00Z`; first exclusive end `2027-01-12T00:00Z` at 02:00Z (one allowed
+retry `2027-01-19T00:00Z` if counts fail, same start, then stop; never move cutoffs for
+late execution or performance); durable private artifacts under `/home/fernando/laya-eval/`;
+original 3 walk-forward folds with per-fold 20% calibration tail; 31-minute embargo and pair
+purges at both boundaries; each fold requires all 3 classes and >=5,000 fit, >=500
+calibration and >=1,000 validation rows after purges (total descriptive only); text-eligible
+rows require sanitized name or symbol, placeholder only for missing field; no retrospective
+text. All variants share row IDs; report full-stream numeric missing-text-bypass sensitivity.
+Numeric baseline first; Laya pinned 0.6.0 commit `55cf4c4...`, max_len 640 (768 only on
+pre-scoring overflow), no truncation, fit-only tuning, Platt on calibration tail, private
+Kaggle T4 cap 9 GPU-hours (one OOM retry 2x32, no paid compute, no freeze-encoder). Variants:
+`numeric_alone`, `zero_shot_floor`, `laya_alone`, `numeric_with_laya_veto`; promotion only
+for veto with retention of >=50% numeric buys and >=30 distinct bought pairs per fold, no
+worse unsellable count/share, strictly better net/buy and total in the same >=2/3 folds,
+positive pooled net and positive paired 95% bootstrap CI lower bound (2,000 pair resamples,
+seed 0); paper replay candidate only. `numeric_plus_laya_feature` is deferred to a separate
+future study with purged forward inner OOF scores; no feature verdict transfers. Gemini
+Decision 2 becomes an allowed exploratory offline fallback under the exact triggers, data
+terms, caps (30M input tokens/$3 equivalent, 3 hours) and protocol in `laya-evaluation.md`,
+only when verified access exists; no new spend. Frozen config hashes are recorded in
+`laya-evaluation.md`; no training, upload, new look or threshold search on 2026-12-25.
