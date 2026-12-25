@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -21,6 +23,9 @@ def write_raw(
     fold_rows: list[tuple[int, int, str]] | None = None,
     text_row_ids: list[int] | None = None,
     with_text: bool = True,
+    times: list[int] | None = None,
+    pairs: list[str] | None = None,
+    nets: list[float | None] | None = None,
 ) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     rows = len(classes)
@@ -29,19 +34,19 @@ def write_raw(
         pa.table(
             {
                 "row_id": ids,
-                "pair": [f"p{i}" for i in ids],
+                "pair": pairs or [f"p{i}" for i in ids],
                 "age_index": [0] * rows,
-                "decision_ms": [1_000 + i * 1_000 for i in ids],
+                "decision_ms": times or [i * 3_600_000 for i in ids],
                 "age_blocks": [float(i) for i in ids],
                 "liquidity_bnb": [None if i % 2 else 2.5 for i in ids],
             }
         ),
         path / "features.parquet",
     )
-    pq.write_table(
-        pa.table({"row_id": ids, "class": classes}),
-        path / "labels.parquet",
-    )
+    labels = {"row_id": ids, "class": classes}
+    if nets is not None:
+        labels["net_bnb"] = nets
+    pq.write_table(pa.table(labels), path / "labels.parquet")
     folds = fold_rows or [(1, 0, "train"), (1, 1, "train"), (1, 2, "valid")]
     pq.write_table(
         pa.table(
@@ -71,9 +76,11 @@ def write_raw(
 def write_synthetic(path: Path) -> Path:
     return write_raw(
         path,
-        classes=["win", "no_fill", "unsellable", "unknown", "loss"],
-        names=["Evil\u0000\nToken", None, "A" * 100, "Unknown", "Lossy"],
-        symbols=["TOK\u007f", None, "\t\n", "UNK", "LOSE"],
+        classes=["win", "no_fill", "unsellable", "unknown", "loss", "win", "win"],
+        names=["Evil\u0000\nToken", None, "A" * 100, "Unknown", "Lossy", None, "Last"],
+        symbols=["TOK\u007f", None, "\t\n", "UNK", "LOSE", "S\nYM", None],
+        nets=[1.25, None, -1.0, None, -0.5, 2.0, None],
+        times=[i * 3_600_000 for i in (0, 1, 4, 3, 2, 5, 6)],
         fold_rows=[
             (1, 2, "valid"),
             (1, 4, "train"),  # trainable loss
@@ -82,7 +89,13 @@ def write_synthetic(path: Path) -> Path:
             (1, 3, "valid"),  # unknown excluded
             (2, 0, "train"),
             (2, 2, "train"),
-            (2, 4, "valid"),
+            (2, 4, "train"),
+            (2, 5, "valid"),
+            (3, 5, "train"),
+            (3, 4, "train"),
+            (3, 2, "train"),
+            (3, 0, "train"),
+            (3, 6, "valid"),
         ],
     )
 
@@ -138,72 +151,157 @@ def test_render_state_contains_only_point_in_time_facts():
     assert "token_symbol=<missing>" in long_text
 
 
-def test_fold_files_use_exact_roles_embargo_and_deterministic_order(tmp_path):
-    dataset = write_synthetic(tmp_path / "dataset")
-    out_a = tmp_path / "out_a"
-    out_b = tmp_path / "out_b"
-
-    report = ld.build_laya_dataset(dataset, out_a)
-    ld.build_laya_dataset(dataset, out_b)
-
-    fold1_train = read_jsonl(out_a / "fold_1_train.jsonl")
-    fold1_valid = read_jsonl(out_a / "fold_1_valid.jsonl")
-    assert [c["expected"]["outcome"] for c in fold1_train] == ["win", "loss"]
-    assert [c["expected"]["outcome"] for c in fold1_valid] == ["unsellable"]
-    assert fold1_train[0]["state"].startswith("token_name=Evil Token; token_symbol=TOK; pair=p0")
-    assert set(fold1_train[0]["questions"]) == {ld.QUESTION_ID}
-    assert fold1_train[0]["questions"][ld.QUESTION_ID]["type"] == "choice"
-    assert set(fold1_train[0]["questions"][ld.QUESTION_ID]["criteria"]) == set(
-        ld.TRAIN_CLASSES
+def test_h4_splits_round_up_tail_and_keep_time_ties_without_validation(tmp_path):
+    times = [0, 2, 1, 3, 4, 5, 6, 7, 7, 9, 10]
+    dataset = write_raw(
+        tmp_path / "ties",
+        classes=["win"] * 11,
+        names=["Name"] * 11,
+        symbols=[None] * 11,
+        times=[t * 3_600_000 for t in times],
+        fold_rows=[(4, i, "train") for i in reversed(range(11))],
     )
 
-    # Embargo rows absent from folds.parquet are not invented; unknown/no_fill are excluded.
-    fold1 = report["folds"]["1"]
-    assert fold1["train"]["items"] == 2
-    assert fold1["train"]["with_text"] == 2
-    assert fold1["train"]["excluded"] == {"no_fill": 1, "unknown": 0}
-    assert fold1["valid"]["items"] == 1
-    assert fold1["valid"]["excluded"] == {"no_fill": 0, "unknown": 1}
-    assert fold1["train"]["classes"] == {"win": 1, "loss": 1, "unsellable": 0}
-    assert report["excluded"] == {"no_fill": 1, "unknown": 1}
-    assert set(p.name for p in out_a.glob("*.jsonl")) == {
-        "fold_1_train.jsonl",
-        "fold_1_valid.jsonl",
-        "fold_2_train.jsonl",
-        "fold_2_valid.jsonl",
+    assert ld.h4_splits(dataset) == {
+        4: {"fit": [0, 2, 1, 3, 4, 5, 6], "calibration": [7, 8, 9, 10], "valid": []}
     }
-    for name in sorted(p.name for p in out_a.glob("*.jsonl")):
-        assert (out_a / name).read_bytes() == (out_b / name).read_bytes()
 
 
-def test_no_fill_and_unknown_never_reach_jsonl_and_missing_text_fails(tmp_path):
+def test_h4_purges_before_text_filtering_at_both_boundaries(tmp_path):
+    hour = 3_600_000
+    embargo = 31 * 60_000
+    cal, valid = 12 * hour, 14 * hour
+    times = [i * hour for i in range(10)] + [
+        cal - embargo, cal - embargo + 1, cal, cal + hour, valid - embargo, valid - embargo + 1,
+        valid, valid + hour, valid + hour,
+    ]
+    pairs = [f"p{i}" for i in range(19)]
+    pairs[12] = pairs[0]  # Textless calibration row purges fit.
+    pairs[16] = pairs[1]  # Textless validation row purges fit.
+    pairs[17] = pairs[13]  # Validation also purges calibration.
+    dataset = write_raw(
+        tmp_path / "boundaries",
+        classes=["win"] * 19,
+        names=[None if i in (2, 12, 16) else "Name" for i in range(19)],
+        symbols=["\n\0"] * 19,
+        times=times,
+        pairs=pairs,
+        fold_rows=[(1, i, "train" if i < 16 else "valid") for i in reversed(range(19))],
+    )
+
+    assert ld.h4_splits(dataset)[1] == {
+        "fit": list(range(3, 11)), "calibration": [14], "valid": [17, 18]
+    }
+    report = ld.build_laya_dataset(dataset, tmp_path / "out")
+    fold = report["folds"]["1"]
+    assert fold["fit"]["purged"] == 3
+    assert fold["calibration"]["purged"] == 2
+    assert all(stats["excluded"]["missing_text"] == 1 for stats in fold.values())
+    assert report["excluded"]["missing_text"] == 3
+
+
+def test_three_folds_ordered_identities_and_deterministic_hashes(tmp_path):
     dataset = write_synthetic(tmp_path / "dataset")
     out = tmp_path / "out"
-    ld.build_laya_dataset(dataset, out)
-    states = [
-        c["state"]
-        for path in out.glob("*.jsonl")
-        for c in read_jsonl(path)
-    ]
-    assert all("token_name=Unknown" not in s for s in states)
-    assert any(f"token_name={'A' * ld.TEXT_CAP};" in s for s in states)
-    assert all("A" * (ld.TEXT_CAP + 1) not in s for s in states)
-    assert all("\u0000" not in s and "\n" not in s for s in states)
+    other = tmp_path / "other"
+    expected = {
+        1: {"fit": [0], "calibration": [4], "valid": [2]},
+        2: {"fit": [0, 4], "calibration": [2], "valid": [5]},
+        3: {"fit": [0, 4, 2], "calibration": [5], "valid": [6]},
+    }
 
-    # A trainable row without token text stays in the JSONL, counted as without text.
-    missing_text_item = write_raw(
-        tmp_path / "missing_text_item",
-        classes=["win", "loss"],
-        names=[None, "Named"],
-        symbols=[None, "NAM"],
-        fold_rows=[(1, 0, "train"), (1, 1, "train")],
+    assert ld.h4_splits(dataset) == expected
+    report = ld.build_laya_dataset(dataset, out)
+    ld.build_laya_dataset(dataset, other)
+
+    assert json.loads((out / "manifest.json").read_text()) == report
+    assert report["protocol"] == "H4 v2"
+    assert report["dataset_id"] == dataset.name
+    assert report["source_dataset"] == str(dataset)
+    assert datetime.fromisoformat(report["created_utc"]).utcoffset().total_seconds() == 0
+    assert report["rows"] == 7 and report["with_text"] == 5
+    assert report["excluded"] == {"no_fill": 1, "unknown": 1, "missing_text": 0}
+    assert report["excluded_labels"]["1"] == {
+        "train": {"no_fill": 1, "unknown": 0}, "valid": {"no_fill": 0, "unknown": 1}
+    }
+    assert report["folds"]["3"]["fit"]["classes"] == {"win": 1, "loss": 1, "unsellable": 1}
+    assert len(list(out.glob("*.jsonl"))) == 9
+    rows, _ = ld.load_dataset(dataset)
+    for fold, roles in expected.items():
+        for role, ids in roles.items():
+            stats = report["folds"][str(fold)][role]
+            assert stats["items"] == stats["with_text"] == len(ids)
+            for key, suffix in (("jsonl", ".jsonl"), ("sidecar", ".sidecar.json")):
+                name = f"fold_{fold}_{role}{suffix}"
+                data = (out / name).read_bytes()
+                assert stats[key] == name
+                assert data == (other / name).read_bytes()
+                assert stats[f"{key}_sha256"] == hashlib.sha256(data).hexdigest()
+            cases = read_jsonl(out / stats["jsonl"])
+            sidecar = json.loads((out / stats["sidecar"]).read_text())
+            identity = {"dataset_id": dataset.name, "fold": fold, "role": role}
+            assert {k: sidecar[k] for k in identity} == identity
+            assert sidecar["jsonl"] == stats["jsonl"]
+            assert sidecar["jsonl_sha256"] == stats["jsonl_sha256"]
+            for i, case, entry in zip(ids, cases, sidecar["rows"], strict=True):
+                row = rows[i]
+                assert case == {
+                    "state": ld.render_state(row),
+                    "questions": {ld.QUESTION_ID: ld.QUESTION},
+                    "expected": {ld.QUESTION_ID: row.label},
+                }
+                assert entry == {
+                    **identity,
+                    "row_id": i,
+                    "pair": row.pair,
+                    "decision_ms": row.decision_ms,
+                    "label": row.label,
+                    "net_bnb": row.net_bnb,
+                    "state_sha256": hashlib.sha256(case["state"].encode("utf-8")).hexdigest(),
+                }
+    assert rows[0].net_bnb == 1.25 and rows[6].net_bnb is None
+    assert read_jsonl(out / "fold_1_fit.jsonl")[0]["state"].startswith(
+        "token_name=Evil Token; token_symbol=TOK; pair=p0"
     )
-    report = ld.build_laya_dataset(missing_text_item, tmp_path / "out_missing_item")
-    assert report["folds"]["1"]["train"]["items"] == 2
-    assert report["folds"]["1"]["train"]["with_text"] == 1
-    cases = read_jsonl(tmp_path / "out_missing_item" / "fold_1_train.jsonl")
-    assert "token_name=<missing>; token_symbol=<missing>" in cases[0]["state"]
+    assert read_jsonl(out / "fold_1_valid.jsonl")[0]["state"].startswith(
+        f"token_name={'A' * ld.TEXT_CAP}; token_symbol=<missing>;"
+    )
+    assert read_jsonl(out / "fold_2_valid.jsonl")[0]["state"].startswith(
+        "token_name=<missing>; token_symbol=S YM;"
+    )
 
+
+def test_state_and_hash_ignore_outcomes_fold_and_future_text(tmp_path):
+    states, hashes = [], []
+    for fold, label, nets in [(1, "win", None), (2, "loss", [-9.125, 1.0, 2.0])]:
+        dataset = write_raw(
+            tmp_path / f"dataset{fold}",
+            classes=[label, "loss", "win"],
+            names=["Tökén", None, f"Future{fold}"],
+            symbols=[None, "\0\n", None],
+            pairs=["p0", "p1", "p1"],
+            nets=nets,
+            fold_rows=[(fold, i, "valid") for i in range(3)],
+        )
+        out = tmp_path / f"out{fold}"
+        report = ld.build_laya_dataset(dataset, out)
+        valid = report["folds"][str(fold)]["valid"]
+        cases = read_jsonl(out / valid["jsonl"])
+        entries = json.loads((out / valid["sidecar"]).read_text())["rows"]
+        assert [entry["row_id"] for entry in entries] == [0, 2]
+        assert entries[0]["net_bnb"] == (None if nets is None else nets[0])
+        assert cases[0]["expected"] == {"outcome": label}
+        states.append(cases[0]["state"])
+        hashes.append(entries[0]["state_sha256"])
+        assert (out / f"fold_{fold}_fit.jsonl").read_bytes() == b""
+    assert states[0] == states[1] == (
+        "token_name=Tökén; token_symbol=<missing>; pair=p0; age_index=0; "
+        "features: age_blocks=0; liquidity_bnb=2.5"
+    )
+    assert hashes[0] == hashes[1] == hashlib.sha256(states[0].encode("utf-8")).hexdigest()
+
+
+def test_missing_or_misaligned_text_fails(tmp_path):
     no_text = write_raw(
         tmp_path / "no_text",
         classes=["win"],
@@ -225,10 +323,31 @@ def test_no_fill_and_unknown_never_reach_jsonl_and_missing_text_fails(tmp_path):
         ld.build_laya_dataset(mismatch, tmp_path / "out4")
 
 
+def test_reject_duplicate_roles_and_outcome_features(tmp_path):
+    duplicate = write_raw(
+        tmp_path / "duplicate",
+        classes=["win"],
+        names=["Name"],
+        symbols=[None],
+        fold_rows=[(1, 0, "train"), (1, 0, "valid")],
+    )
+    with pytest.raises(ld.LayaDatasetError, match="appears twice"):
+        ld.h4_splits(duplicate)
+
+    dataset = write_synthetic(tmp_path / "leak")
+    features = dataset / "features.parquet"
+    pq.write_table(pq.read_table(features).append_column("net_bnb", pa.array([1.0] * 7)), features)
+    with pytest.raises(ld.LayaDatasetError, match="outcome"):
+        ld.build_laya_dataset(dataset, tmp_path / "out")
+
+
 def test_cli_prints_counts(tmp_path, capsys):
     dataset = write_synthetic(tmp_path / "dataset")
     out = tmp_path / "out"
     assert ld.main(["--dataset", str(dataset), "--out", str(out)]) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["folds"]["1"]["train"]["items"] == 2
-    assert report["folds"]["1"]["train"]["with_text"] == 2
+    fit = report["folds"]["1"]["fit"]
+    assert fit["items"] == fit["with_text"] == 1
+    assert fit["classes"] == {"win": 1, "loss": 0, "unsellable": 0}
+    assert (out / fit["sidecar"]).is_file()
+    assert report == json.loads((out / "manifest.json").read_text())

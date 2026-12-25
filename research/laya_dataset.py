@@ -1,4 +1,4 @@
-"""Build deterministic fold-aware ``laya-train`` JSONL from a dataset directory.
+"""Build H4 v2 fit, calibration and validation JSONL with ordered identity sidecars.
 
 The dataset is the set of files ``cryptobot dataset build`` writes: features, labels, folds
 and the point-in-time text sidecar. Token name and symbol are untrusted text: control
@@ -10,10 +10,13 @@ characters are removed and length is capped before they enter ``state``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -22,6 +25,12 @@ KEY_COLUMNS = ("row_id", "pair", "age_index", "decision_ms")
 TRAIN_CLASSES = ("win", "loss", "unsellable")
 EXCLUDED_CLASSES = ("no_fill", "unknown")
 ROLES = ("train", "valid")
+H4_ROLES = ("fit", "calibration", "valid")
+H4_EMBARGO_MS = 31 * 60_000
+H4_CALIBRATION_TAIL = 0.20
+H4_MIN_FIT = 5_000
+H4_MIN_CALIBRATION = 500
+H4_MIN_VALIDATION = 1_000
 TEXT_CAP = 64
 MISSING_TEXT = "<missing>"
 QUESTION_ID = "outcome"
@@ -50,6 +59,7 @@ class Row:
     label: str
     token_name: str | None
     token_symbol: str | None
+    net_bnb: float | None = None
 
 
 def sanitize_text(value: str | None, cap: int = TEXT_CAP) -> str:
@@ -148,10 +158,14 @@ def load_dataset(dataset_dir: Path) -> tuple[list[Row], dict[int, dict[str, list
         raise LayaDatasetError("features, labels and text row ids do not match")
 
     feature_names = [n for n in features.column_names if n not in KEY_COLUMNS]
+    forbidden = {"class", "label", "net_bnb", "horizon_end_ms", "fold", "role", "expected"}
+    if forbidden.intersection(feature_names):
+        raise LayaDatasetError("features.parquet contains outcome or fold metadata")
     pairs = features["pair"].to_pylist()
     age_index = features["age_index"].to_pylist()
     decision_ms = features["decision_ms"].to_pylist()
     labels_col = labels["class"].to_pylist()
+    nets = labels["net_bnb"].to_pylist() if "net_bnb" in labels.column_names else [None] * rows
     names = text["token_name"].to_pylist()
     symbols = text["token_symbol"].to_pylist()
     columns = {
@@ -162,6 +176,9 @@ def load_dataset(dataset_dir: Path) -> tuple[list[Row], dict[int, dict[str, list
         label = labels_col[i]
         if label not in TRAIN_CLASSES and label not in EXCLUDED_CLASSES:
             raise LayaDatasetError(f"row {i} has an unknown class {label!r}")
+        net = _jsonable(nets[i])
+        if net is not None and (not isinstance(net, (float, int)) or not math.isfinite(net)):
+            raise LayaDatasetError(f"row {i} has invalid net_bnb")
         loaded.append(
             Row(
                 row_id=i,
@@ -174,6 +191,7 @@ def load_dataset(dataset_dir: Path) -> tuple[list[Row], dict[int, dict[str, list
                 label=label,
                 token_name=names[i],
                 token_symbol=symbols[i],
+                net_bnb=float(net) if net is not None else None,
             )
         )
 
@@ -205,53 +223,135 @@ def _case(row: Row) -> dict:
     }
 
 
-def build_laya_dataset(dataset_dir: Path, out_dir: Path) -> dict:
+def _has_text(row: Row) -> bool:
+    return any(sanitize_text(value) != MISSING_TEXT for value in (row.token_name, row.token_symbol))
+
+
+def _purge(earlier: list[Row], later: list[Row]) -> list[Row]:
+    if not later:
+        return earlier
+    cutoff = later[0].decision_ms - H4_EMBARGO_MS
+    pairs = {row.pair for row in later}
+    return [row for row in earlier if row.decision_ms <= cutoff and row.pair not in pairs]
+
+
+def _h4_splits(dataset_dir: Path) -> tuple[list[Row], dict[int, dict[str, list[int]]], dict]:
+    """Compute IDs and audit counts from the same loaded rows used for export."""
     rows, folds = load_dataset(dataset_dir)
+    eligible = {r.row_id for r in rows if r.label in TRAIN_CLASSES and _has_text(r)}
+    counts = Counter(r.label for r in rows)
+    report = {
+        "rows": len(rows),
+        "with_text": len(eligible),
+        "excluded": {c: counts[c] for c in EXCLUDED_CLASSES},
+        "excluded_labels": {},
+        "folds": {},
+    }
+    report["excluded"]["missing_text"] = sum(counts[c] for c in TRAIN_CLASSES) - len(eligible)
+    splits = {}
+    for fold, roles in sorted(folds.items()):
+        # Non-trainable labels have no fit/calibration assignment.
+        excluded = {}
+        report["excluded_labels"][str(fold)] = excluded
+        trainable = {}
+        for role, ids in roles.items():
+            counts = Counter(rows[i].label for i in ids)
+            excluded[role] = {c: counts[c] for c in EXCLUDED_CLASSES}
+            trainable[role] = sorted(
+                (rows[i] for i in ids if rows[i].label in TRAIN_CLASSES),
+                key=lambda r: (r.decision_ms, r.row_id),
+            )
+        train, valid = trainable["train"], trainable["valid"]
+        cut = len(train) - math.ceil(len(train) * H4_CALIBRATION_TAIL)
+        while cut > 0 and train[cut - 1].decision_ms == train[cut].decision_ms:
+            cut -= 1
+        fit, calibration = train[:cut], train[cut:]
+        kept = {
+            "fit": _purge(_purge(fit, calibration), valid),
+            "calibration": _purge(calibration, valid),
+            "valid": valid,
+        }
+        splits[fold] = {}
+        stats = {}
+        report["folds"][str(fold)] = stats
+        for role, original in zip(H4_ROLES, (fit, calibration, valid), strict=True):
+            ids = [r.row_id for r in kept[role] if r.row_id in eligible]
+            splits[fold][role] = ids
+            counts = Counter(rows[i].label for i in ids)
+            stats[role] = {
+                "items": len(ids),
+                "with_text": len(ids),
+                "classes": {c: counts[c] for c in TRAIN_CLASSES},
+                "excluded": {"missing_text": len(kept[role]) - len(ids)},
+                "purged": len(original) - len(kept[role]),
+            }
+    return rows, splits, report
+
+
+def h4_splits(dataset_dir: Path) -> dict[int, dict[str, list[int]]]:
+    """Return H4 v2 eligible row IDs per original fold and fit/calibration/valid role.
+
+    Order is (decision_ms, row_id). Reserve the latest 20% of trainable training rows,
+    rounding up and moving all boundary ties into calibration. At fit|calibration and
+    then train|valid, drop earlier rows sharing any later pair or with decision_ms
+    greater than later_start - H4_EMBARGO_MS (exactly 31 minutes is allowed).
+    Only then require a sanitized name or symbol. Empty later roles impose no purge.
+    The caller checks H4_MIN_FIT, H4_MIN_CALIBRATION, H4_MIN_VALIDATION and classes.
+    """
+    return _h4_splits(dataset_dir)[1]
+
+
+def _write_role(path: Path, identity: dict, rows: list[Row], ids: list[int]) -> dict:
+    digest = hashlib.sha256()
+    entries = []
+    with path.open("wb") as stream:
+        for i in ids:
+            row = rows[i]
+            case = _case(row)
+            line = (json.dumps(case, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+            stream.write(line)
+            digest.update(line)
+            entries.append(
+                {
+                    **identity,
+                    "row_id": i,
+                    "state_sha256": hashlib.sha256(case["state"].encode("utf-8")).hexdigest(),
+                    "pair": row.pair,
+                    "decision_ms": row.decision_ms,
+                    "label": row.label,
+                    "net_bnb": row.net_bnb,
+                }
+            )
+
+    files = {"jsonl": path.name, "jsonl_sha256": digest.hexdigest()}
+    sidecar = path.with_suffix(".sidecar.json")
+    data = json.dumps({**identity, **files, "rows": entries}, sort_keys=True).encode("utf-8")
+    sidecar.write_bytes(data)
+    return {**files, "sidecar": sidecar.name, "sidecar_sha256": hashlib.sha256(data).hexdigest()}
+
+
+def build_laya_dataset(dataset_dir: Path, out_dir: Path) -> dict:
+    """Write H4 v2 cases, identity sidecars and a bounded manifest of hashes and counts."""
+    dataset_dir = Path(dataset_dir).resolve()
+    rows, splits, report = _h4_splits(dataset_dir)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    report: dict = {
-        "rows": len(rows),
-        "excluded": {name: 0 for name in EXCLUDED_CLASSES},
-        "folds": {},
-        "files": {},
-    }
-    for row in rows:
-        if row.label in EXCLUDED_CLASSES:
-            report["excluded"][row.label] += 1
-
-    for fold in sorted(folds):
-        report["folds"][str(fold)] = {}
-        for role in ROLES:
-            ids = sorted(folds[fold][role])
-            trainable: list[Row] = []
-            classes = {c: 0 for c in TRAIN_CLASSES}
-            excluded = {c: 0 for c in EXCLUDED_CLASSES}
-            with_text = 0
-            for row_id in ids:
-                row = rows[row_id]
-                if row.label in EXCLUDED_CLASSES:
-                    excluded[row.label] += 1
-                    continue
-                classes[row.label] += 1
-                if (
-                    sanitize_text(row.token_name) != MISSING_TEXT
-                    or sanitize_text(row.token_symbol) != MISSING_TEXT
-                ):
-                    with_text += 1
-                trainable.append(row)
+    report.update(
+        protocol="H4 v2",
+        dataset_id=dataset_dir.name,
+        source_dataset=str(dataset_dir),
+        created_utc=datetime.now(UTC).isoformat(),
+        files={},
+    )
+    for fold, roles in splits.items():
+        for role, ids in roles.items():
             path = out_dir / f"fold_{fold}_{role}.jsonl"
-            lines = [
-                json.dumps(_case(row), ensure_ascii=False, sort_keys=True)
-                for row in sorted(trainable, key=lambda r: r.row_id)
-            ]
-            path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            identity = {"dataset_id": dataset_dir.name, "fold": fold, "role": role}
+            report["folds"][str(fold)][role].update(_write_role(path, identity, rows, ids))
             report["files"][f"{fold}_{role}"] = str(path)
-            report["folds"][str(fold)][role] = {
-                "items": len(trainable),
-                "with_text": with_text,
-                "classes": classes,
-                "excluded": excluded,
-            }
+    (out_dir / "manifest.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     return report
 
 
