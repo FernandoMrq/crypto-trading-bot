@@ -1,0 +1,14 @@
+# Periodically checks that the continuous futures recorder is fresh, has free space
+# and keeps the 180-day / 150 GB retention policy; alerts to journal and desktop.
+[Unit]
+Description=Check futures recorder space/health every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=cryptobot-futures-watch.service
+
+[Install]
+WantedBy=timers.target

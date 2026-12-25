@@ -100,3 +100,37 @@ tools with 10 feature tests; depth payloads are full top-10 replacement snapshot
 `depthUpdate` name, and `aggTrade.m=False` is a taker buy. The earlier ~7.1 h partial projection
 (~805 MB/day) is superseded by this full-day result. No model, feature/strategy verdict, sealed
 data, order or real-money change was made.
+
+## Continuous recording and space monitoring (2026-12-25)
+
+After the 24 h review, the owner authorized starting continuous recording now and watching disk
+space. `config/futures-recorder.toml` now sets `retention_days = 180.0` and
+`max_total_gb = 150.0` (keeping the existing `min_free_gb = 50.0` hard guard), and
+`deploy/cryptobot-futures-record.service` runs without `--duration-sec` with
+`Restart=on-failure`. The updated unit was installed and started at 2026-12-25T15:33:40Z;
+`cryptobot-futures-record.service` is enabled and active/running.
+
+`research/futures_recorder.py` prunes at startup and every 300 s in maintenance: hourly
+`.jsonl.zst` files whose hour end is older than the 180-day cutoff are removed, then the oldest
+remaining hourly files are removed oldest-first until the total compressed data size is at most
+150 GB. Open hourly files and non-data files (`status.json`, etc.) are never deleted; no writes
+occur outside the output directory. `status.json` now includes `retention` (`days`,
+`max_total_bytes`, `pruned_files`, `pruned_bytes`, `last_prune_at`). The 50 GB free-space guard
+still stops the recorder cleanly; with `Restart=on-failure` a clean guard stop is not
+auto-restarted, while an unexpected crash restarts after 10 s.
+
+A new alert-only watcher `research/futures_space_watch.py` runs as the user oneshot unit
+`cryptobot-futures-watch.service` from the enabled `cryptobot-futures-watch.timer` every
+5 minutes. It reads `status.json` (read-only; no data-directory writes) and checks status
+freshness (<= 60 s), continuous mode (`duration_sec == 0`), free space (warn below 100 GB),
+retention (180 days / 150 GB), and message freshness (<= 120 s). On failure it prints and
+writes an alert to the journal/log (`~/.local/state/cryptobot/futures-space-watch.log`),
+attempts a desktop `notify-send`, and records state in
+`~/.local/state/cryptobot/futures-space-watch.json`; alerts repeat at most every 30 minutes
+and the job always exits 0 (alert-only). The first run at 2026-12-25T15:36:38Z reported
+healthy: `/mnt/dados` had 323.9 GB free, both sockets connected, `bad_json=0`, retention
+enabled with 0 files pruned (the existing 24 h sample is retained).
+
+Tests: futures recorder/reader/features and watcher tests pass (33 targeted); full `research`
+suite 312 passed and Ruff clean. No model, sealed data, other collector/service, or real-money
+change was made.

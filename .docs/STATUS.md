@@ -1,7 +1,7 @@
 ---
 state: em andamento
-next_step: "Revisar e aprovar a retenção de futuros após a medição 24 h concluída (642,9 MiB/dia comprimido, 648 MiB em 785 arquivos, 0 erros; recomendação: manter a amostra e, em gravação contínua futura, retenção rotativa de 180 dias/~121 GB + guard de 50 GB); H4 v2 congelado, corrigido e revisado, com primeiro gate agendado para 2027-01-12 02:00 UTC e retry condicional de contagem em 2027-01-19 02:00 UTC; seguir Tendência do Bitcoin em paper ('in test', instalado e rodando); backlog pendente do app: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
-blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado baixado e verificado, mas forward real/GPU/Kaggle ainda não testados; retenção de futuros contínua a decidir após a medição 24 h (recorder parado); dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
+next_step: "Gravação contínua de futuros ativa com retenção rotativa de 180 dias/teto de 150 GB + guard de 50 GB, vigiada a cada 5 min (alerta abaixo de 100 GB livres); H4 v2 congelado, corrigido e revisado, com primeiro gate agendado para 2027-01-12 02:00 UTC e retry condicional de contagem em 2027-01-19 02:00 UTC; seguir Tendência do Bitcoin em paper ('in test', instalado e rodando); backlog pendente do app: simulate-view, config-editor, retrain-pipeline, training-view, install-app"
+blocker: "H4 v2 sem look novo antes de 2027-01-12; checkpoint Laya 0.6.0 privado baixado e verificado, mas forward real/GPU/Kaggle ainda não testados; dinheiro real bloqueado por confirmação escrita de venue e parecer jurídico/tributário; fine-tune completo não cabe na GPU local de 6 GB"
 updated: 2026-12-25
 verify: "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo test --workspace --features live"
 owner_repo: ""
@@ -58,8 +58,8 @@ protocol `.docs/research/daytrade-data.md`, config `config/futures-recorder.toml
 `/mnt/dados/cryptobot/futures`: top-10 book snapshots every 100 ms, aggregated trades, mark
 price/funding every 1 s and liquidations filtered to the universe, compressed with zstd into
 hourly files with local receive-ms prefix. The 24 h measurement (`--duration-sec 86400`, 50 GB
-free-space guard) ended at **2026-12-25T14:15:10Z** with `Result=success`/exit 0; the service is
-inactive and was not restarted. It wrote **785 `.jsonl.zst` files + `status.json`** (648 MiB on
+free-space guard) ended at **2026-12-25T14:15:10Z** with `Result=success`/exit 0. It wrote
+**785 `.jsonl.zst` files + `status.json`** (648 MiB on
 disk): **642.9 MiB compressed / 4.9 GiB uncompressed / 15,116,286 records** over 24.00 h
 (14:15:06.447Z to 14:15:05.466Z), with **0 bad lines, incomplete/corrupt or unterminated
 frames**. Receive latency: mean 142.6 ms, p50 139, p95 150, p99 208, max 1,631 ms. Per stream:
@@ -70,10 +70,22 @@ hours are empty (185 files). Two brief reconnects on 2026-12-24 (public_depth 19
 market 19:29:00–02Z; one error each) caused no reported corruption or missing dense hour.
 Linear projection: **674.2 MB/day compressed** (5.27 GB/day uncompressed). `/mnt/dados` has
 323.9 GB free; with the 50 GB guard, ~273.9 GB headroom is ~406 days at this rate (480 days to
-empty). Recommendation: keep the whole 24 h sample; if a continuous recorder is approved later,
-use rolling 180-day retention (~121 GB compressed, hard cap 150 GB) plus the 50 GB guard; 365
-days (~246 GB) is too tight on the current 302 GiB free. No retention config or recorder change
-was made today, and no new model or sealed data was touched. The read-only
+empty), so 180 days (~121 GB) + 150 GB cap keeps the current sample inside the free space.
+Continuous recording was then authorized and started: `config/futures-recorder.toml` sets
+`retention_days = 180.0`, `max_total_gb = 150.0` and `min_free_gb = 50.0`; the unit runs
+without `--duration-sec` with `Restart=on-failure` and was installed/started at
+**2026-12-25T15:33:40Z** (enabled, active/running). Retention prunes at startup and every
+300 s: hourly files whose hour end is older than 180 days, then oldest-first until the total
+is at most 150 GB; open hours and non-data files are never deleted, and `status.json` adds a
+`retention` block. The hard 50 GB guard still stops the recorder cleanly; `Restart=on-failure`
+does not auto-restart a clean guard stop. A new alert-only watcher
+`research/futures_space_watch.py` runs via the enabled user timer
+`cryptobot-futures-watch.timer` every 5 min: it reads `status.json` only and checks freshness
+(<= 60 s), continuous mode, free space (warn below 100 GB), retention (180 d / 150 GB) and
+message age (<= 120 s), alerting through journal/log/desktop with a 30 min cooldown and always
+exiting 0; state lives under `~/.local/state/cryptobot/`. The first check at 15:36:38Z was
+healthy (323.9 GB free, both sockets connected, `bad_json=0`, 0 files pruned). Full research
+tests 312 passed and Ruff clean. No new model or sealed data was touched. The read-only
 `research/futures_reader.py` and causal features `research/futures_features.py` (28 columns, 10
 tests) are in place; the earlier ~7.1 h partial projection (~805 MB/day) was superseded by this
 full-day result. Depth payloads are full top-10 replacement snapshots despite the `depthUpdate`

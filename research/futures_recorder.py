@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import shutil
 import signal
@@ -22,7 +23,7 @@ import sys
 import time
 import tomllib
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,8 @@ class Config:
     flush_seconds: float = 1.0
     status_seconds: float = 5.0
     min_free_gb: float = 50.0
+    retention_days: float = 0.0
+    max_total_gb: float = 0.0
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -74,6 +77,12 @@ class Config:
         market_base = str(raw.get("market_ws_base", DEFAULT_MARKET_BASE)).rstrip("/")
         if not public_base.startswith("wss://") or not market_base.startswith("wss://"):
             raise ValueError("websocket bases must start with wss://")
+        retention_days = float(raw.get("retention_days", 0.0))
+        max_total_gb = float(raw.get("max_total_gb", 0.0))
+        if not math.isfinite(retention_days) or retention_days < 0:
+            raise ValueError("retention_days must be finite and non-negative")
+        if not math.isfinite(max_total_gb) or max_total_gb < 0:
+            raise ValueError("max_total_gb must be finite and non-negative")
         return cls(
             symbols=tuple(clean),
             depth_levels=depth_levels,
@@ -84,6 +93,8 @@ class Config:
             flush_seconds=float(raw.get("flush_seconds", 1.0)),
             status_seconds=float(raw.get("status_seconds", 5.0)),
             min_free_gb=float(raw.get("min_free_gb", 50.0)),
+            retention_days=retention_days,
+            max_total_gb=max_total_gb,
         )
 
     def public_url(self) -> str:
@@ -203,11 +214,15 @@ class Recorder:
         self.min_free_bytes = int(
             (config.min_free_gb if min_free_gb is None else min_free_gb) * 1_000_000_000
         )
+        self.max_total_bytes = int(config.max_total_gb * 1_000_000_000)
         self.writer = RecordWriter(out_dir)
         self.stop = asyncio.Event()
         self.symbols = set(config.symbols)
         self.started_ms = int(time.time() * 1000)
         self.last_msg_ms: int | None = None
+        self.pruned_files = 0
+        self.pruned_bytes = 0
+        self.last_prune_at: str | None = None
         self.stats: dict[str, dict[str, int]] = {
             label: {"messages": 0, "bytes": 0} for label in STREAM_LABELS
         }
@@ -254,7 +269,106 @@ class Recorder:
             "connections": self.connections,
             "disk_free_bytes": free,
             "min_free_bytes": self.min_free_bytes,
+            "retention": {
+                "days": self.config.retention_days,
+                "max_total_bytes": self.max_total_bytes,
+                "pruned_files": self.pruned_files,
+                "pruned_bytes": self.pruned_bytes,
+                "last_prune_at": self.last_prune_at,
+            },
         }
+
+    def _data_files(self) -> list[tuple[datetime, Path, int]]:
+        """Completed or open hourly data files, ordered oldest hour first."""
+        out = self.out_dir.resolve()
+        found: list[tuple[datetime, Path, int]] = []
+        if not self.out_dir.exists():
+            return found
+        for path in self.out_dir.rglob("*.jsonl.zst"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                rel = path.relative_to(self.out_dir)
+                if not path.resolve().is_relative_to(out) or len(rel.parts) != 3:
+                    continue
+                date_str, _symbol, filename = rel.parts
+                label, sep, hour_str = filename.removesuffix(".jsonl.zst").rpartition("-")
+                if label not in STREAM_LABELS or not sep or not hour_str.isdigit():
+                    continue
+                hour = int(hour_str)
+                if not 0 <= hour < 24:
+                    continue
+                day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=UTC)
+                size = path.stat().st_size
+            except (OSError, ValueError):
+                continue
+            found.append((day + timedelta(hours=hour + 1), path, size))
+        found.sort(key=lambda item: (item[0], str(item[1])))
+        return found
+
+    def prune_retention(self, now: datetime | None = None) -> dict[str, int]:
+        """Drop old or over-cap hourly files, never an open file or non-data file."""
+        now = datetime.now(UTC) if now is None else now
+        files = self._data_files()
+        protected = {open_file.path.resolve() for open_file in self.writer.files.values()}
+        deleted: set[Path] = set()
+        removed_files = 0
+        removed_bytes = 0
+        removed_paths: set[Path] = set()
+
+        def remove(path: Path, size: int) -> bool:
+            nonlocal removed_files, removed_bytes
+            resolved = path.resolve()
+            if resolved in protected or resolved in deleted:
+                return False
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                print(
+                    f"[{datetime.now(UTC).isoformat()}] retention skip {path}: {exc}",
+                    flush=True,
+                )
+                return False
+            deleted.add(resolved)
+            removed_files += 1
+            removed_bytes += size
+            removed_paths.add(path)
+            return True
+
+        if self.config.retention_days > 0:
+            cutoff = now - timedelta(days=self.config.retention_days)
+            for hour_end, path, size in files:
+                if hour_end <= cutoff:
+                    remove(path, size)
+
+        if self.max_total_bytes > 0:
+            remaining = sum(size for _, _, size in files) - removed_bytes
+            for _hour_end, path, size in files:
+                if remaining <= self.max_total_bytes:
+                    break
+                if path.resolve() in deleted:
+                    continue
+                if remove(path, size):
+                    remaining -= size
+
+        out = self.out_dir.resolve()
+        directories = {path.parent for path in removed_paths} | {
+            path.parent.parent for path in removed_paths
+        }
+        for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+            resolved = directory.resolve()
+            if resolved.is_relative_to(out) and resolved != out:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+
+        self.pruned_files += removed_files
+        self.pruned_bytes += removed_bytes
+        self.last_prune_at = now.isoformat()
+        return {"files": removed_files, "bytes": removed_bytes}
 
     def write_status(self) -> None:
         path = self.out_dir / "status.json"
@@ -338,6 +452,7 @@ class Recorder:
 
     async def _maintenance_loop(self) -> None:
         last_status = 0.0
+        last_prune = time.monotonic()
         tick = max(0.2, min(self.config.flush_seconds, 1.0))
         while not self.stop.is_set():
             try:
@@ -357,6 +472,21 @@ class Recorder:
                         flush=True,
                     )
                     self.stop.set()
+            if now - last_prune >= 300.0:
+                try:
+                    removed = self.prune_retention()
+                    if removed["files"]:
+                        print(
+                            f"[{datetime.now(UTC).isoformat()}] retention removed "
+                            f"{removed['files']} files / {removed['bytes']} bytes",
+                            flush=True,
+                        )
+                except OSError as exc:
+                    print(
+                        f"[{datetime.now(UTC).isoformat()}] retention error: {exc}",
+                        flush=True,
+                    )
+                last_prune = now
 
     async def _timer(self) -> None:
         if self.duration_sec <= 0:
@@ -369,9 +499,23 @@ class Recorder:
 
     async def run(self) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            removed = self.prune_retention()
+            if removed["files"]:
+                print(
+                    f"[{datetime.now(UTC).isoformat()}] retention removed "
+                    f"{removed['files']} files / {removed['bytes']} bytes",
+                    flush=True,
+                )
+        except OSError as exc:
+            print(
+                f"[{datetime.now(UTC).isoformat()}] retention error: {exc}",
+                flush=True,
+            )
         print(
             f"[{datetime.now(UTC).isoformat()}] recording {len(self.symbols)} symbols "
-            f"to {self.out_dir}",
+            f"to {self.out_dir} (retention_days={self.config.retention_days}, "
+            f"max_total_bytes={self.max_total_bytes})",
             flush=True,
         )
         tasks = [

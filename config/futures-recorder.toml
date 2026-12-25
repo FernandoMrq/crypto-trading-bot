@@ -17,3 +17,5 @@ market_ws_base = "wss://fstream.binance.com/market"
 flush_seconds = 1.0
 status_seconds = 5.0
 min_free_gb = 50.0
+retention_days = 180.0
+max_total_gb = 150.0

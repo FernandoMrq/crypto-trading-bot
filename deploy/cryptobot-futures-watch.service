@@ -1,0 +1,9 @@
+# Alert-only disk, retention and freshness watch for the continuous futures recorder.
+# Run every 5 minutes by cryptobot-futures-watch.timer. Read-only on the data directory.
+[Unit]
+Description=cryptobot futures recorder space and health watch
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/@me/crypto-trading-bot
+ExecStart=%h/@me/crypto-trading-bot/research/.venv/bin/python research/futures_space_watch.py

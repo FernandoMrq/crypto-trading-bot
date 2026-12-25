@@ -60,6 +60,16 @@ def test_config_rejects_bad_values(tmp_path):
         r.Config.load(write_config(tmp_path, symbols=["BTCUSDT", "btcusdt"]))
     with pytest.raises(ValueError, match="wss://"):
         r.Config.load(write_config(tmp_path, public_ws_base="ws://example.test"))
+    with pytest.raises(ValueError, match="retention_days"):
+        r.Config.load(write_config(tmp_path, retention_days=-1))
+    with pytest.raises(ValueError, match="max_total_gb"):
+        r.Config.load(write_config(tmp_path, max_total_gb=-1))
+
+
+def test_config_loads_retention(tmp_path):
+    cfg = r.Config.load(write_config(tmp_path, retention_days=180.0, max_total_gb=150.0))
+    assert cfg.retention_days == 180.0
+    assert cfg.max_total_gb == 150.0
 
 
 def test_classify_message_routes_and_filters():
@@ -155,4 +165,66 @@ def test_recorder_routes_messages_and_writes_status(tmp_path):
     assert status["symbols"] == ["BTCUSDT", "ETHUSDT"]
     assert status["stats"]["depth"]["messages"] == 1
     assert status["disk_free_bytes"] > 0
+    assert status["retention"] == {
+        "days": 0.0,
+        "max_total_bytes": 0,
+        "pruned_files": 0,
+        "pruned_bytes": 0,
+        "last_prune_at": None,
+    }
     assert recorder.last_msg_ms is not None
+
+
+def _put_data(out, rel: str, size: int):
+    path = out / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+    return path
+
+
+def test_prune_retention_age_cap_and_status(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    old = _put_data(out, "2026-06-01/BTCUSDT/depth-10.jsonl.zst", 100)
+    mid = _put_data(out, "2026-12-25/BTCUSDT/depth-10.jsonl.zst", 60)
+    newer = _put_data(out, "2026-12-25/ETHUSDT/agg_trades-11.jsonl.zst", 60)
+    status = out / "status.json"
+    status.write_text("{}")
+    cfg = r.Config(
+        symbols=("BTCUSDT", "ETHUSDT"),
+        retention_days=180.0,
+        max_total_gb=100 / 1_000_000_000,
+    )
+    recorder = r.Recorder(cfg, out)
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    result = recorder.prune_retention(now=now)
+    assert result == {"files": 2, "bytes": 160}
+    assert not old.exists() and not mid.exists()
+    assert newer.exists() and status.exists()
+    assert not old.parent.exists()
+    assert (recorder.pruned_files, recorder.pruned_bytes) == (2, 160)
+    recorder.write_status()
+    retention = json.loads(status.read_text())["retention"]
+    assert retention["days"] == 180.0
+    assert retention["max_total_bytes"] == 100
+    assert retention["pruned_files"] == 2
+    assert retention["pruned_bytes"] == 160
+    assert retention["last_prune_at"] == now.isoformat()
+
+
+def test_prune_retention_protects_open_hour_file(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    cfg = r.Config(symbols=("BTCUSDT",), retention_days=180.0)
+    recorder = r.Recorder(cfg, out)
+    old_ms = int(datetime(2026, 6, 1, 10, 30, tzinfo=UTC).timestamp() * 1000)
+    recorder.writer.write(old_ms, "BTCUSDT", "depth", {"e": "depthUpdate"})
+    recorder.writer.flush_all()
+    open_path = next(iter(recorder.writer.files.values())).path
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    assert recorder.prune_retention(now=now) == {"files": 0, "bytes": 0}
+    assert open_path.exists()
+    recorder.writer.close_all()
+    result = recorder.prune_retention(now=now)
+    assert result["files"] == 1 and result["bytes"] > 0
+    assert not open_path.exists()

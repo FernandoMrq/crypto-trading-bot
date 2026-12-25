@@ -10,11 +10,11 @@
 #   journalctl --user -u cryptobot-futures-record -f
 #   cat /mnt/dados/cryptobot/futures/status.json
 #
-# This first unit is one 24 h size measurement: it exits after 86400 s and does not restart.
-# Remove --duration-sec and switch Restart to on-failure only after the measured size and
-# retention are reviewed.
+# Continuous run after the 24 h size measurement and retention review (180 days /
+# 150 GB cap plus the 50 GB free-space guard). The disk guard exits cleanly (0)
+# and systemd does not restart it; unexpected crashes restart on-failure.
 [Unit]
-Description=cryptobot public futures market-data recorder (24 h measurement)
+Description=cryptobot public futures market-data recorder (continuous, retention)
 After=network-online.target
 Wants=network-online.target
 
@@ -23,8 +23,9 @@ Wants=network-online.target
 ExecStartPre=/bin/sh -c 'timeout 300 sh -c "until timedatectl show -p NTPSynchronized --value | grep -qx yes; do sleep 5; done" || echo "clock not synchronized after 5 minutes, starting anyway"'
 TimeoutStartSec=360
 WorkingDirectory=%h/@me/crypto-trading-bot
-ExecStart=%h/@me/crypto-trading-bot/research/.venv/bin/python research/futures_recorder.py --config config/futures-recorder.toml --out /mnt/dados/cryptobot/futures --duration-sec 86400
-Restart=no
+ExecStart=%h/@me/crypto-trading-bot/research/.venv/bin/python research/futures_recorder.py --config config/futures-recorder.toml --out /mnt/dados/cryptobot/futures
+Restart=on-failure
+RestartSec=10
 Nice=10
 MemoryMax=256M
 KillSignal=SIGTERM
