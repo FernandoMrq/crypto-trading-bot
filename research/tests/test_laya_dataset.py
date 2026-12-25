@@ -14,6 +14,11 @@ import pytest
 import laya_dataset as ld
 
 
+@pytest.fixture(autouse=True)
+def clean_repo(monkeypatch):
+    monkeypatch.setattr(ld, "_repo_state", lambda: ("a" * 40, False))
+
+
 def write_raw(
     path: Path,
     *,
@@ -31,7 +36,9 @@ def write_raw(
     rows = len(classes)
     ids = list(range(rows))
     (path / "summary.json").write_text(
-        json.dumps({"dataset_id": path.name, "from_ms": 0, "to_ms": 30_000_000})
+        json.dumps(
+            {"dataset_id": path.name, "from_ms": ld.H4_START_MS, "to_ms": ld.H4_FIRST_END_MS}
+        )
     )
     pq.write_table(
         pa.table(
@@ -223,7 +230,7 @@ def test_three_folds_ordered_identities_and_deterministic_hashes(tmp_path):
     assert report["source_dataset"] == str(dataset)
     assert (report["repo_commit"], report["repo_dirty"]) == ld._repo_state()
     assert len(report["repo_commit"]) == 40 and type(report["repo_dirty"]) is bool
-    assert report["range"] == {"from_ms": 0, "to_ms": 30_000_000}
+    assert report["range"] == {"from_ms": ld.H4_START_MS, "to_ms": ld.H4_FIRST_END_MS}
     assert report["input_sha256"] == {
         p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in dataset.iterdir()
     }
@@ -362,6 +369,49 @@ def test_cli_prints_counts(tmp_path, capsys):
     assert fit["classes"] == {"win": 1, "loss": 0, "unsellable": 0}
     assert (out / fit["sidecar"]).is_file()
     assert report == json.loads((out / "manifest.json").read_text())
+
+
+@pytest.mark.parametrize("end", [1799712000000, 1800316800000])
+def test_frozen_ranges_allowed(tmp_path, end):
+    dataset = write_synthetic(tmp_path / "dataset")
+    bounds = {"from_ms": 1797897600000, "to_ms": end}
+    (dataset / "summary.json").write_text(json.dumps({"dataset_id": dataset.name, **bounds}))
+    assert ld.provenance(dataset)["range"] == bounds
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        (0, 30_000_000),
+        (1797897600001, 1799712000000),
+        (1797897600000, 1800316800001),
+        (1797897600000.0, 1800316800000),
+        (1797897600000, 1799712000000.0),
+    ],
+)
+def test_range_must_be_frozen(tmp_path, start, end):
+    dataset = write_synthetic(tmp_path / "dataset")
+    (dataset / "summary.json").write_text(
+        json.dumps({"dataset_id": dataset.name, "from_ms": start, "to_ms": end})
+    )
+    with pytest.raises(ld.LayaDatasetError, match="frozen range"):
+        ld.provenance(dataset)
+
+
+def test_dirty_repo_leaves_output_untouched(tmp_path, monkeypatch):
+    dataset = write_synthetic(tmp_path / "dataset")
+    out = tmp_path / "out"
+    monkeypatch.setattr(ld, "_repo_state", lambda: ("b" * 40, True))
+    with pytest.raises(ld.LayaDatasetError, match="repository worktree is dirty"):
+        ld.build_laya_dataset(dataset, out)
+    assert not out.exists()
+
+    out.mkdir()
+    manifest = out / "manifest.json"
+    manifest.write_text("original")
+    with pytest.raises(ld.LayaDatasetError, match="repository worktree is dirty"):
+        ld.build_laya_dataset(dataset, out)
+    assert list(out.iterdir()) == [manifest] and manifest.read_text() == "original"
 
 
 def test_summary_and_frozen_configs_required(tmp_path, monkeypatch):

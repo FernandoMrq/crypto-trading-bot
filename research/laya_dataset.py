@@ -32,6 +32,10 @@ FROZEN_CONFIG_SHA256 = {
     "config/risk.toml": "9d3d9be9697a7be71c63e64873bd12abf7ff00f96992c7f6da663eee3a9c77e7",
     "config/alerts.toml": "0e14aa6fd35c6b441e2f68a2ffdfa378fbbf7daf27dfe3971f9c27bb6dddc952",
 }
+H4_START_MS = 1797897600000
+H4_FIRST_END_MS = 1799712000000
+H4_RETRY_END_MS = 1800316800000
+H4_ALLOWED_RANGES = {(H4_START_MS, H4_FIRST_END_MS), (H4_START_MS, H4_RETRY_END_MS)}
 INPUT_FILES = ("features.parquet", "labels.parquet", "folds.parquet", "text.parquet")
 KEY_COLUMNS = ("row_id", "pair", "age_index", "decision_ms")
 TRAIN_CLASSES = ("win", "loss", "unsellable")
@@ -364,8 +368,12 @@ def provenance(dataset_dir: Path) -> dict:
     if not isinstance(summary, dict) or summary.get("dataset_id") != dataset_dir.name:
         raise LayaDatasetError(f"{summary_path}: dataset_id mismatch")
     bounds = {key: summary.get(key) for key in ("from_ms", "to_ms")}
-    if any(type(v) is not int for v in bounds.values()) or bounds["from_ms"] >= bounds["to_ms"]:
-        raise LayaDatasetError(f"{summary_path}: invalid range")
+    if (
+        any(type(v) is not int for v in bounds.values())
+        or bounds["from_ms"] >= bounds["to_ms"]
+        or (bounds["from_ms"], bounds["to_ms"]) not in H4_ALLOWED_RANGES
+    ):
+        raise LayaDatasetError(f"{summary_path}: invalid frozen range")
     for name, expected in FROZEN_CONFIG_SHA256.items():
         if not (REPO_ROOT / name).is_file() or sha256(REPO_ROOT / name) != expected:
             raise LayaDatasetError(f"frozen config mismatch: {name}")
@@ -387,6 +395,8 @@ def build_laya_dataset(dataset_dir: Path, out_dir: Path) -> dict:
     rows, splits, report = _h4_splits(dataset_dir)
     report.update(provenance(dataset_dir))
     commit, dirty = _repo_state()
+    if dirty:
+        raise LayaDatasetError("repository worktree is dirty; commit before building")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     report.update(

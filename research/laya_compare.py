@@ -494,13 +494,11 @@ def _verify_meta(path, identity, model, count, report):
         "cpu_fallbacks": 0,
         "scores_sha256": hashes[f"{model}/{stem}.scores.jsonl"],
         "sidecar_sha256": hashes[f"{stem}.sidecar.json"],
+        "numeric_report_sha256": report["numeric_report_sha256"],
+        "jsonl_sha256": hashes[f"{stem}.jsonl"],
     }
     if model == "tuned":
         required["fit_sha256"] = hashes[f"fold_{fold}_fit.jsonl"]
-    if isinstance(meta, dict) and "numeric_report_sha256" in meta:
-        required["numeric_report_sha256"] = report["numeric_report_sha256"]
-    if isinstance(meta, dict) and "jsonl_sha256" in meta:
-        required["jsonl_sha256"] = hashes[f"{stem}.jsonl"]
     _identity(meta, required, path)
     settings = {key: meta.get(key) for key in ("max_len", "device", "dtype")}
     extra = meta.keys() - required.keys() - settings.keys() - RUNNER_TELEMETRY
@@ -540,6 +538,9 @@ def _laya_fold(rows, split, fold, sidecars, scores, report):
             path = scores / model / f"fold_{fold}_{role}.scores.jsonl"
             vectors[model][role] = _load_scores(path, identity, expected, report["file_sha256"])
             _verify_meta(path.with_suffix(".meta.json"), identity, model, len(expected), report)
+    checkpoints = report["checkpoints"]
+    if checkpoints[f"tuned/fold_{fold}"] == checkpoints["zero_shot"]:
+        raise InvalidInput(f"fold {fold}: tuned checkpoint matches zero_shot")
     return vectors
 
 
@@ -806,6 +807,7 @@ def _evaluate(dataset_dir, sidecars, scores=None):
             return report
         ds, rows, splits, pairs, batches = numeric
         report["numeric_report_sha256"] = hashlib.sha256(_report_bytes(report)).hexdigest()
+        report["evaluation_repo_commit"], report["evaluation_repo_dirty"] = ld._repo_state()
 
         vectors = {f: _laya_fold(rows, splits[f], f, sidecars, scores, report) for f in FOLDS}
         for fold, batch in batches.items():

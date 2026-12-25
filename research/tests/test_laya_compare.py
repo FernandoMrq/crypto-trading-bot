@@ -9,10 +9,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from test_laya_runner import FakeAgent, FakeEncoder, write_checkpoint, write_manifest
 
 import calibration as cal
 import laya_compare as lc
 import laya_dataset as ld
+import laya_runner as runner
 import strategy_eval as se
 import train_gbt as tg
 
@@ -104,9 +106,9 @@ def test_injected_predictors_run_on_four_variants_without_any_model():
 
 
 @pytest.fixture
-def dataset(tmp_path, monkeypatch):
-    root = tmp_path / "fixture"
-    root.mkdir()
+def raw_dataset(tmp_path, monkeypatch):
+    root = tmp_path / "datasets/fixture"
+    root.mkdir(parents=True)
     ids = np.arange(553)
     # Every five rows have two wins. Numeric also buys one loss, tuned veto removes it.
     kind = ids % 5
@@ -121,8 +123,8 @@ def dataset(tmp_path, monkeypatch):
                 "dataset_id": root.name,
                 "feature_manifest_sha256": sha,
                 "embargo_ms": 0,
-                "from_ms": 0,
-                "to_ms": 553 * 3_600_000,
+                "from_ms": ld.H4_START_MS,
+                "to_ms": ld.H4_FIRST_END_MS,
             }
         )
     )
@@ -167,7 +169,6 @@ def dataset(tmp_path, monkeypatch):
     assert lc.MIN_ROWS == {"fit": 5000, "calibration": 500, "valid": 1000}
     monkeypatch.setattr(lc, "MIN_ROWS", {"fit": 200, "calibration": 50, "valid": 100})
     monkeypatch.setattr(ld, "_repo_state", lambda: ("a" * 40, False))
-    ld.build_laya_dataset(root, tmp_path / "jsonl")
 
     def fit(ds, rows, hp, seed):
         assert rows.tolist() == list(range(200))
@@ -176,6 +177,12 @@ def dataset(tmp_path, monkeypatch):
     monkeypatch.setattr(tg, "fit", fit)
     monkeypatch.setattr(tg, "positive_scores", lambda model, x: x[:, 1] / 10.0)
     return root
+
+
+@pytest.fixture
+def dataset(raw_dataset, tmp_path):
+    ld.build_laya_dataset(raw_dataset, tmp_path / "jsonl")
+    return raw_dataset
 
 
 def test_cli_gate_prints_json(dataset, capsys):
@@ -423,6 +430,10 @@ def test_insufficient_numeric_pairs_or_no_veto_buys(metrics):
 
 def write_scores(dataset, root, numeric_path=None):
     sidecars = root / "jsonl"
+    if numeric_path is None:
+        numeric_path = root / "numeric.json"
+        numeric_path.write_bytes(lc._report_bytes(lc.numeric_dataset(dataset)))
+    numeric_hash = ld.sha256(numeric_path)
     for fold in lc.FOLDS:
         for role in ("calibration", "valid"):
             stem = f"fold_{fold}_{role}"
@@ -448,6 +459,8 @@ def write_scores(dataset, root, numeric_path=None):
                     "checkpoint_sha256": {"weights": (str(fold) if model == "tuned" else "a") * 64},
                     "scores_sha256": ld.sha256(path),
                     "sidecar_sha256": ld.sha256(sidecar),
+                    "numeric_report_sha256": numeric_hash,
+                    "jsonl_sha256": ld.sha256(sidecars / f"{stem}.jsonl"),
                     "max_len": 640,
                     "device": "cuda",
                     "dtype": "float32",
@@ -455,15 +468,15 @@ def write_scores(dataset, root, numeric_path=None):
                 }
                 if model == "tuned":
                     meta["fit_sha256"] = ld.sha256(sidecars / f"fold_{fold}_fit.jsonl")
-                if numeric_path:
-                    meta["numeric_report_sha256"] = ld.sha256(numeric_path)
-                    meta["jsonl_sha256"] = ld.sha256(sidecars / f"{stem}.jsonl")
                 path.with_suffix(".meta.json").write_text(json.dumps(meta))
 
 
-def test_compare_cli_paired_metrics_and_full_stream_bypass(dataset, tmp_path, capsys):
+def test_compare_cli_paired_metrics_and_full_stream_bypass(dataset, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(ld, "_repo_state", lambda: ("b" * 40, True))
     numeric_path = tmp_path / "numeric.json"
     assert lc.main(["numeric", "--dataset", str(dataset), "--out", str(numeric_path)]) == 0
+    numeric = json.loads(numeric_path.read_bytes())
+    assert "evaluation_repo_commit" not in numeric and "evaluation_repo_dirty" not in numeric
     capsys.readouterr()
     write_scores(dataset, tmp_path, numeric_path)
     scores = tmp_path / "scores"
@@ -476,6 +489,8 @@ def test_compare_cli_paired_metrics_and_full_stream_bypass(dataset, tmp_path, ca
     assert json.loads(capsys.readouterr().out)["decision"] == report["decision"]
     assert report["decision"] == "paper replay candidate"
     assert report["numeric_report_sha256"] == ld.sha256(numeric_path)
+    assert report["evaluation_repo_commit"] == "b" * 40
+    assert report["evaluation_repo_dirty"] is True
     assert report["paper_replay_candidate"] and report["protocol"] == "H4 v2"
     assert report["dataset_id"] == dataset.name
     assert report["checkpoints"]["tuned/fold_1"] == {"weights": "1" * 64}
@@ -507,6 +522,51 @@ def test_compare_cli_paired_metrics_and_full_stream_bypass(dataset, tmp_path, ca
     assert sensitivity["pooled"]["missing_text_rows"] == 3
     assert sensitivity["pooled"]["bypassed_numeric_buys"] == 2
     assert sensitivity["pooled"][lc.VETO]["approved"] == 122
+
+
+def test_recipe_builder_numeric_runner_compare(raw_dataset, tmp_path, monkeypatch):
+    class TunedAgent(FakeAgent):
+        def predict_batch(self, states, questions, max_len):
+            index = int(states[0].split("age_index=")[1].split(";")[0])
+            self.p_win = 0.7 if index % 5 in (0, 3) else 0.6
+            return super().predict_batch(states, questions, max_len)
+
+    dataset_id = raw_dataset.name
+    corpus = tmp_path / "jsonl" / dataset_id
+    scores = tmp_path / "scores" / dataset_id
+    reports = tmp_path / "reports" / dataset_id
+    numeric = reports / "numeric.json"
+    comparison = reports / "compare.json"
+    ld.build_laya_dataset(raw_dataset, corpus)
+    assert_harness_failure(lc.numeric_dataset(raw_dataset), "manifest.json")
+    args = ["--dataset", str(raw_dataset), "--sidecars", str(corpus)]
+    assert lc.main(["numeric", *args, "--out", str(numeric)]) == 0
+    numeric_hash = ld.sha256(numeric)
+
+    base = write_checkpoint(tmp_path / "base")
+    manifest = write_manifest(tmp_path / "base.json", base)
+    monkeypatch.setattr(runner, "LayaEncoder", FakeEncoder)
+    monkeypatch.setattr(
+        runner, "load_agent", lambda model, device: FakeAgent() if model == base else TunedAgent()
+    )
+    for fold in lc.FOLDS:
+        tuned = write_checkpoint(tmp_path / f"tuned_{fold}")
+        (tuned / "model.safetensors").write_text(f"weights for fold {fold}")
+        tuned_manifest = write_manifest(
+            tmp_path / f"tuned_{fold}.json",
+            tuned,
+            fold=fold,
+            fit_sha256=ld.sha256(corpus / f"fold_{fold}_fit.jsonl"),
+        )
+        for tag, model, path in (("zero_shot", base, manifest), ("tuned", tuned, tuned_manifest)):
+            for output in runner.score_fold(corpus, model, path, fold, tag, scores, numeric):
+                meta = json.loads(output.with_suffix(".meta.json").read_bytes())
+                assert meta["numeric_report_sha256"] == numeric_hash
+
+    assert lc.main(["compare", *args, "--scores", str(scores), "--out", str(comparison)]) == 0
+    report = json.loads(comparison.read_bytes())
+    assert report["numeric_report_sha256"] == numeric_hash
+    assert report["decision"] == "paper replay candidate"
 
 
 def test_compare_rejects_corrupt_sidecar_and_missing_scores(dataset, tmp_path):
@@ -615,6 +675,21 @@ def test_bad_manifest_stops_both_commands(dataset, tmp_path, field):
     assert_harness_failure(out, "manifest.json")
 
 
+def test_matching_unfrozen_summary_and_manifest_stop_both_commands(dataset, tmp_path):
+    path = tmp_path / "jsonl/manifest.json"
+    manifest = json.loads(path.read_bytes())
+    summary = dataset / "summary.json"
+    data = json.loads(summary.read_bytes())
+    data["to_ms"] = manifest["range"]["to_ms"] = 1799712000001
+    summary.write_text(json.dumps(data))
+    manifest["input_sha256"]["summary.json"] = ld.sha256(summary)
+    path.write_text(json.dumps(manifest))
+
+    out = lc.numeric_dataset(dataset)
+    assert out == lc.compare_dataset(dataset, tmp_path / "scores")
+    assert_harness_failure(out, "frozen range")
+
+
 @pytest.mark.parametrize(
     "file",
     [
@@ -647,6 +722,9 @@ def test_missing_provenance(dataset, tmp_path, file):
         ("checkpoint_sha256", {"weights": "b" * 64}),
         ("model_revision", "bad"),
         ("numeric_report_sha256", "0" * 64),
+        ("jsonl_sha256", "0" * 64),
+        ("numeric_report_sha256", None),
+        ("jsonl_sha256", None),
         ("rows", 0),
         ("unknown", True),
     ],
@@ -661,6 +739,29 @@ def test_invalid_meta(dataset, tmp_path, field, value):
         meta[field] = value
     path.write_text(json.dumps(meta))
     assert_harness_failure(lc.compare_dataset(dataset, tmp_path / "scores"), path.name)
+
+
+@pytest.mark.parametrize("field", ["numeric_report_sha256", "jsonl_sha256"])
+def test_missing_hash_in_all_metas(dataset, tmp_path, field):
+    write_scores(dataset, tmp_path)
+    scores = tmp_path / "scores"
+    paths = list(scores.glob("*/*.meta.json"))
+    assert len(paths) == 12
+    for path in paths:
+        meta = json.loads(path.read_bytes())
+        del meta[field]
+        path.write_text(json.dumps(meta))
+    assert_harness_failure(lc.compare_dataset(dataset, scores), field)
+
+
+def test_tuned_checkpoint_must_differ_from_base(dataset, tmp_path):
+    write_scores(dataset, tmp_path)
+    scores = tmp_path / "scores"
+    for path in (scores / "tuned").glob("fold_3_*.meta.json"):
+        meta = json.loads(path.read_bytes())
+        meta["checkpoint_sha256"] = {"weights": "a" * 64}
+        path.write_text(json.dumps(meta))
+    assert_harness_failure(lc.compare_dataset(dataset, scores), "checkpoint")
 
 
 def test_floor_checkpoint_must_match_across_folds(dataset, tmp_path):
